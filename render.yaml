@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: paritypass
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: models/gemini-3.1-flash-lite

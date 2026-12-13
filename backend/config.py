@@ -95,7 +95,7 @@ class Settings:
         if not self.cobol_cmd or self.cobol_cmd.startswith("wsl "):
             return env
         cobc_path = Path(self.cobol_cmd)
-        if cobc_path.parent.name.lower() == "bin":
+        if os.name == "nt" and cobc_path.parent.name.lower() == "bin":
             root = cobc_path.parent.parent
             root_str = str(root)
             env.setdefault("COB_MAIN_DIR", root_str + os.sep)

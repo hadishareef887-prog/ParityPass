@@ -117,7 +117,7 @@ def run_java_case(
     settings: Settings | None = None,
 ) -> JavaExecResult:
     cfg = settings or get_settings()
-    cmd = [cfg.java_cmd]
+    cmd = [cfg.java_cmd, "-Xms16m", "-Xmx96m"]
     if jacoco_exec_path is not None and cfg.jacoco_ready:
         # Use forward slashes for javaagent argument on Windows
         dest = str(jacoco_exec_path).replace("\\", "/")
