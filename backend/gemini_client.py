@@ -13,7 +13,8 @@ import json
 import random
 import re
 import time
-from typing import Callable, TypeVar
+import types as pytypes
+from typing import Callable, TypeVar, get_args, get_origin
 
 from google import genai
 from google.genai import types
@@ -28,6 +29,8 @@ from backend.schemas import (
     RuleItem,
     RuleLedger,
     RuleLineMapping,
+    WorkspaceBrief,
+    WorkspaceScanReport,
 )
 
 T = TypeVar("T", bound=BaseModel)
@@ -150,6 +153,71 @@ def _strip_code_fences(text: str) -> str:
     return cleaned.strip()
 
 
+def _extract_json_payload(text: str) -> str:
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE).strip()
+    cleaned = _strip_code_fences(cleaned)
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        return cleaned
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+def _unwrap_optional(ann):
+    origin = get_origin(ann)
+    if origin is pytypes.UnionType or str(origin) == "typing.Union":
+        args = [a for a in get_args(ann) if a is not type(None)]
+        return args[0] if len(args) == 1 else ann
+    return ann
+
+
+def _coerce_nulls_for_schema(obj, schema_cls):
+    if not isinstance(obj, dict) or not hasattr(schema_cls, "model_fields"):
+        return obj
+    coerced = dict(obj)
+    for fname, field_info in schema_cls.model_fields.items():
+        ann = _unwrap_optional(field_info.annotation)
+        origin = get_origin(ann)
+        val = coerced.get(fname)
+        if val is None:
+            raw_origin = get_origin(field_info.annotation)
+            is_nullable = (raw_origin is pytypes.UnionType or str(raw_origin) == "typing.Union") and type(None) in get_args(field_info.annotation)
+            if origin is list:
+                coerced[fname] = []
+            elif ann is str and not is_nullable:
+                coerced[fname] = ""
+        elif ann is int and isinstance(val, list) and val:
+            pick = val[-1] if "end" in fname else val[0]
+            try:
+                coerced[fname] = int(pick)
+            except (TypeError, ValueError):
+                pass
+        elif ann is int and isinstance(val, str):
+            try:
+                coerced[fname] = int(float(val.strip()))
+            except ValueError:
+                pass
+        elif origin is list and isinstance(val, list):
+            item_args = get_args(ann)
+            item_cls = item_args[0] if item_args else None
+            if item_cls and hasattr(item_cls, "model_fields"):
+                coerced[fname] = [_coerce_nulls_for_schema(it, item_cls) for it in val]
+            elif item_cls is str:
+                coerced[fname] = [str(it) for it in val if it is not None]
+        elif hasattr(ann, "model_fields") and isinstance(val, dict):
+            coerced[fname] = _coerce_nulls_for_schema(val, ann)
+    return coerced
+
+
+def _parse_and_validate_json(raw_text: str, schema_cls: type[T]) -> T:
+    payload = _extract_json_payload(raw_text)
+    loaded = json.loads(payload)
+    coerced = _coerce_nulls_for_schema(loaded, schema_cls)
+    return schema_cls.model_validate(coerced)
+
+
 def _sanitize_error_message(exc: Exception, api_key: str) -> str:
     msg = f"{type(exc).__name__}: {exc}"
     if api_key:
@@ -171,6 +239,8 @@ class GeminiClient:
         self._client_factory = client_factory
         self._client = None
         self._discovered_model: str | None = None
+        self._candidate_models: list[str] | None = None
+        self._failed_models: set[str] = set()
         self._backoff_delays = backoff_delays
         self._sleep_fn = sleep_fn
 
@@ -182,19 +252,27 @@ class GeminiClient:
         if self._client_factory is not None:
             self._client = self._client_factory(self.settings.gemini_api_key)
         else:
+            timeout_ms = (
+                self.settings.gemini_timeout_ms
+                if self.settings.gemini_timeout_ms > 0
+                else 45000
+            )
             self._client = genai.Client(
                 api_key=self.settings.gemini_api_key,
-                http_options=types.HttpOptions(timeout=90000),
+                http_options=types.HttpOptions(
+                    timeout=timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
             )
         return self._client
 
-    def discover_active_model(self, force_refresh: bool = False) -> str:
-        """Validate or discover a supported Gemini model via client.models.list()."""
-        if self._discovered_model and not force_refresh:
-            return self._discovered_model
+    def discover_candidate_models(self, force_refresh: bool = False) -> list[str]:
+        """Return ordered generateContent-capable Gemini models (preferred first, healthy fallbacks next)."""
+        if self._candidate_models is not None and not force_refresh:
+            return list(self._candidate_models)
 
         if not self.settings.gemini_api_key:
-            return self.settings.gemini_model or ""
+            return [self.settings.gemini_model] if self.settings.gemini_model else []
 
         client = self._get_client()
         available: list[str] = []
@@ -207,46 +285,86 @@ class GeminiClient:
                     available.append(name)
         except Exception:
             if self.settings.gemini_model:
-                self._discovered_model = self.settings.gemini_model
-                return self._discovered_model
+                self._candidate_models = [self.settings.gemini_model]
+                return list(self._candidate_models)
             raise
 
-        if self.settings.gemini_model:
-            preferred = self.settings.gemini_model
-            pref_short = preferred.replace("models/", "")
-            for candidate in available:
-                if candidate == preferred or candidate.replace("models/", "") == pref_short:
-                    self._discovered_model = candidate
-                    return candidate
-            # Even if list omits it or differs slightly, honor explicit env setting if non-empty
-            self._discovered_model = preferred
-            return preferred
-
-        # Prefer fast, verified free-tier Flash-Lite / Flash text models discovered from API
+        excluded_substrings = (
+            "tts",
+            "image",
+            "nano-banana",
+            "deep-research",
+            "embedding",
+            "robotics",
+            "computer-use",
+            "native-audio",
+            "-live",
+            "customtools",
+        )
         priority_patterns = [
-            "gemini-3.5-flash-lite",
             "gemini-3.1-flash-lite",
-            "gemini-3.8-flash",
-            "gemini-3.7-flash",
-            "gemini-3.6-flash",
-            "gemini-3.5-flash",
+            "gemini-3.5-flash-lite",
             "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "gemini-3.5-flash",
             "gemini-2.5-flash",
             "gemini-2.5-pro",
         ]
-        excluded_substrings = ("tts", "image", "nano-banana", "deep-research", "embedding")
+
+        ordered: list[str] = []
+        if self.settings.gemini_model:
+            preferred = self.settings.gemini_model
+            pref_short = preferred.replace("models/", "")
+            matched_pref = next(
+                (c for c in available if c == preferred or c.replace("models/", "") == pref_short),
+                preferred,
+            )
+            ordered.append(matched_pref)
+
         for pat in priority_patterns:
             for candidate in available:
                 cand_l = candidate.lower()
                 if pat in cand_l and not any(ex in cand_l for ex in excluded_substrings):
-                    self._discovered_model = candidate
-                    return candidate
+                    if candidate not in ordered:
+                        ordered.append(candidate)
 
-        if available:
-            self._discovered_model = available[0]
+        for candidate in available:
+            cand_l = candidate.lower()
+            if not any(ex in cand_l for ex in excluded_substrings) and candidate not in ordered:
+                ordered.append(candidate)
+
+        if not ordered:
+            raise RuntimeError("No generateContent-capable Gemini models returned by client.models.list().")
+
+        self._candidate_models = ordered
+        return list(ordered)
+
+    def discover_active_model(self, force_refresh: bool = False) -> str:
+        """Validate or discover the active Gemini model (preserving any working fallback model)."""
+        if self._discovered_model and not force_refresh and self._discovered_model not in self._failed_models:
             return self._discovered_model
 
-        raise RuntimeError("No generateContent-capable Gemini models returned by client.models.list().")
+        if not self.settings.gemini_api_key:
+            return self.settings.gemini_model or ""
+
+        candidates = self.discover_candidate_models(force_refresh=force_refresh)
+        for cand in candidates:
+            if cand not in self._failed_models:
+                self._discovered_model = cand
+                return cand
+        self._discovered_model = candidates[0]
+        return self._discovered_model
+
+    def _is_failover_eligible(self, exc: Exception) -> bool:
+        if _is_retryable_exception(exc):
+            return True
+        code = _extract_status_code(exc)
+        if code in (404, 400):
+            return True
+        msg = str(exc).upper()
+        return "NOT_FOUND" in msg or "NO LONGER AVAILABLE" in msg
 
     def _call_structured(
         self,
@@ -265,61 +383,122 @@ class GeminiClient:
             raise GeminiAPIError(metrics.error_message or "Missing API key", metrics, status_code=401)
 
         client = self._get_client()
-        model_name = self.discover_active_model()
+        candidates = self.discover_candidate_models()
+        ordered_candidates = [c for c in candidates if c not in self._failed_models] or list(candidates)
+        if self._discovered_model and self._discovered_model in ordered_candidates:
+            ordered_candidates = [
+                self._discovered_model,
+                *[c for c in ordered_candidates if c != self._discovered_model],
+            ]
 
         t_start = time.perf_counter()
         last_exc: Exception | None = None
+        last_model = ordered_candidates[0]
         retries_used = 0
 
-        for attempt in range(MAX_RETRIES + 1):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
+        # Preserve full exponential backoff on single-model setups (and unit tests);
+        # when multiple Gemini models exist, allow 1 quick retry before failing over.
+        single_model_mode = len(ordered_candidates) <= 1
+
+        for idx, model_name in enumerate(ordered_candidates):
+            last_model = model_name
+            max_model_attempts = (MAX_RETRIES + 1) if single_model_mode else 2
+            switched_away = False
+
+            for attempt in range(max_model_attempts):
+                try:
+                    use_zero_think = (
+                        self._client_factory is None
+                        and operation in ("extract_rule_ledger", "summarize_workspace")
+                        and ("3.1" in model_name.lower() or "2.5-flash" in model_name.lower())
+                    )
+                    gen_cfg = types.GenerateContentConfig(
                         system_instruction=system_instruction,
                         response_mime_type="application/json",
                         response_schema=schema_cls,
                         temperature=0.1,
-                    ),
-                )
-                raw_text = getattr(response, "text", None) or ""
-                if not raw_text.strip():
-                    raise ValueError("Empty response text returned by Gemini API.")
-                parsed = schema_cls.model_validate_json(_strip_code_fences(raw_text))
+                        thinking_config=types.ThinkingConfig(thinking_budget=0) if use_zero_think else None,
+                    )
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=gen_cfg,
+                    )
+                    raw_text = getattr(response, "text", None) or ""
+                    if not raw_text.strip():
+                        raise ValueError("Empty response text returned by Gemini API.")
+                    parsed = schema_cls.model_validate_json(_strip_code_fences(raw_text))
 
-                usage = getattr(response, "usage_metadata", None)
-                prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
-                output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
-                total_tokens = int(getattr(usage, "total_token_count", 0) or (prompt_tokens + output_tokens))
+                    usage = getattr(response, "usage_metadata", None)
+                    prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+                    output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+                    total_tokens = int(getattr(usage, "total_token_count", 0) or (prompt_tokens + output_tokens))
 
-                metrics = GeminiCallMetrics(
-                    operation=operation,
-                    model=model_name,
-                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
-                    prompt_tokens=prompt_tokens,
-                    output_tokens=output_tokens,
-                    total_tokens=total_tokens,
-                    retry_count=retries_used,
-                    success=True,
-                )
-                return parsed, metrics
+                    self._discovered_model = model_name
+                    metrics = GeminiCallMetrics(
+                        operation=operation,
+                        model=model_name,
+                        latency_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
+                        prompt_tokens=prompt_tokens,
+                        output_tokens=output_tokens,
+                        total_tokens=total_tokens,
+                        retry_count=retries_used,
+                        success=True,
+                    )
+                    return parsed, metrics
 
-            except Exception as exc:
-                last_exc = exc
-                if attempt < MAX_RETRIES and _is_retryable_exception(exc):
-                    retries_used += 1
-                    base_delay = self._backoff_delays[min(attempt, len(self._backoff_delays) - 1)]
-                    jitter = random.uniform(0.05, 0.25) if base_delay > 0 else 0.0
-                    self._sleep_fn(base_delay + jitter)
-                    continue
+                except Exception as exc:
+                    last_exc = exc
+                    code = _extract_status_code(exc)
+
+                    # Invalid credentials / auth errors must fail immediately across Gemini models
+                    if code in (401, 403):
+                        break
+
+                    has_fallback = idx + 1 < len(ordered_candidates)
+                    if code == 404 or "NOT_FOUND" in str(exc).upper():
+                        self._failed_models.add(model_name)
+                        if has_fallback:
+                            retries_used += 1
+                            switched_away = True
+                        break
+
+                    if single_model_mode:
+                        if attempt < MAX_RETRIES and _is_retryable_exception(exc):
+                            retries_used += 1
+                            base_delay = self._backoff_delays[min(attempt, len(self._backoff_delays) - 1)]
+                            jitter = random.uniform(0.05, 0.25) if base_delay > 0 else 0.0
+                            self._sleep_fn(base_delay + jitter)
+                            continue
+                        break
+
+                    # Multi-model failover mode
+                    if _is_retryable_exception(exc):
+                        retries_used += 1
+                        if attempt == 0 and code not in (429,):
+                            base_delay = min(self._backoff_delays[0], 1.5) if self._backoff_delays else 0.0
+                            if base_delay > 0:
+                                self._sleep_fn(base_delay + random.uniform(0.05, 0.2))
+                            continue
+                        if has_fallback:
+                            self._failed_models.add(model_name)
+                            switched_away = True
+                        break
+
+                    if has_fallback and self._is_failover_eligible(exc):
+                        retries_used += 1
+                        self._failed_models.add(model_name)
+                        switched_away = True
+                    break
+
+            if not switched_away:
                 break
 
         assert last_exc is not None
         err_msg = _sanitize_error_message(last_exc, self.settings.gemini_api_key)
         metrics = GeminiCallMetrics(
             operation=operation,
-            model=model_name,
+            model=last_model,
             latency_ms=round((time.perf_counter() - t_start) * 1000.0, 2),
             retry_count=retries_used,
             success=False,
@@ -331,7 +510,7 @@ class GeminiClient:
         system_instruction = (
             "You are a legacy COBOL compiler & business-rule analyst. "
             "Extract precise business rules from the numbered COBOL source. "
-            "Every rule MUST cite exact [start_line, end_line] numbers from the provided source. "
+            "Every rule MUST set exact integer fields `start_line` and `end_line` (single integers, never arrays) from the provided source. "
             "Do not invent behavior not present in the code."
         )
         prompt = f"""Analyze the following numbered COBOL program ({program_name}) and extract a complete Rule Ledger JSON matching the schema.
@@ -376,6 +555,8 @@ Strict Requirements:
 - Read ONE line from `System.in` via `BufferedReader`.
 - Use `BigDecimal` for all monetary/decimal values. Format decimal outputs with exact 2 decimal places (`setScale(2, ...).toPlainString()`).
 - Match COBOL's validation behavior: print `ERR|INVALID_INPUT` and call `System.exit(1)` on invalid/malformed inputs.
+- Format `java_code` cleanly as multi-line indented source with standard newlines (NEVER minify onto a single line).
+- For COBOL `PERFORM VARYING` or multi-step division without `ROUNDED`, mirror intermediate `PIC` decimal scale with `setScale(scale, RoundingMode.DOWN)` so intermediate truncation matches GnuCOBOL byte-for-byte.
 - Replicate COBOL rounding literally: `ROUNDED` -> `RoundingMode.HALF_UP`; WITHOUT `ROUNDED` -> `RoundingMode.DOWN` (truncation).
 - Annotate each translated rule block in the Java source with inline comments like `// @rule R-01 (L40-L85)` matching the Rule IDs below.
 - Populate `rule_line_map` linking each Rule ID to COBOL lines and Java lines.
@@ -423,7 +604,7 @@ Current Java source (`ParityTarget.java`):
 {current_java}
 ```
 
-Return JSON with `root_cause`, complete repaired `repaired_java_code` (keeping `public class ParityTarget` and `// @rule R-XX` comments), and updated `rule_line_map`."""
+Return JSON with `root_cause`, complete multi-line properly indented `repaired_java_code` (keeping `public class ParityTarget` and `// @rule R-XX` comments, NEVER minified onto one line), and updated `rule_line_map`."""
         repair, metrics = self._call_structured("repair_java", prompt, JavaRepairResponse, system_instruction)
         repair.rule_line_map = build_rule_line_map(repair.repaired_java_code, rule_ledger)
         return repair, metrics
@@ -444,6 +625,46 @@ COBOL source:
 {cobol_source}
 ```"""
         return self._call_structured("baseline_single_shot", prompt, JavaTranslation, system_instruction)
+
+    def summarize_workspace(self, scan_report: WorkspaceScanReport) -> WorkspaceBrief:
+        """Analyze an entire scanned COBOL workspace to recommend migration order & risk guards."""
+        system_instruction = (
+            "You are a principal legacy modernization architect analyzing an entire COBOL workspace. "
+            "Produce a concise, honest WorkspaceBrief JSON grounded strictly in the scanned module metadata provided. "
+            "Recommend migrating standalone pure-batch modules first and explicitly flag COPY/CALL/EXEC SQL/CICS dependencies."
+        )
+        summary_rows = [
+            {
+                "path": f.relative_path,
+                "kind": f.kind,
+                "module": f.module_name,
+                "loc": f.loc,
+                "paragraphs": f.paragraphs[:12],
+                "copy_refs": f.copy_refs,
+                "call_refs": f.call_refs,
+                "unsupported_constructs": f.unsupported_constructs,
+                "runnable_locally": f.runnable_locally,
+                "baseline_inputs_count": len(f.baseline_inputs),
+            }
+            for f in scan_report.files
+            if f.kind in ("program", "copybook")
+        ]
+        prompt = f"""Analyze this scanned COBOL repository workspace and return a WorkspaceBrief JSON.
+
+Workspace Name: {scan_report.workspace_root}
+Totals: {scan_report.program_count} programs, {scan_report.copybook_count} copybooks, {scan_report.total_loc} total LOC ({scan_report.runnable_count} locally runnable, {scan_report.guarded_count} guarded for external I/O).
+
+Scanned Modules & Copybooks:
+{json.dumps(summary_rows, indent=2)}
+
+Cross-File Dependency Edges:
+{json.dumps([e.model_dump() for e in scan_report.edges], indent=2)}
+"""
+        brief, metrics = self._call_structured("summarize_workspace", prompt, WorkspaceBrief, system_instruction)
+        brief.workspace_name = scan_report.workspace_root
+        brief.model = metrics.model
+        brief.total_tokens = metrics.total_tokens
+        return brief
 
 
 class MockGeminiClient:
@@ -743,3 +964,30 @@ public class ParityTarget {{
         java_code = self._inv_fee_java(buggy=True) if is_inv else self._tier_disc_java(buggy=True)
         metrics = GeminiCallMetrics(operation="baseline_single_shot", model="mock-offline-ci", latency_ms=14.0, prompt_tokens=360, output_tokens=440, total_tokens=800)
         return JavaTranslation(class_name="ParityTarget", java_code=java_code, notes="Mock single-shot baseline"), metrics
+
+    def summarize_workspace(self, scan_report: WorkspaceScanReport) -> WorkspaceBrief:
+        runnable = [f.module_name or f.relative_path for f in scan_report.files if f.kind == "program" and f.runnable_locally]
+        guarded = [f.module_name or f.relative_path for f in scan_report.files if f.kind == "program" and not f.runnable_locally]
+        copybooks = [f.relative_path for f in scan_report.files if f.kind == "copybook"]
+        return WorkspaceBrief(
+            workspace_name=scan_report.workspace_root,
+            executive_summary=(
+                f"Static workspace scan of {scan_report.program_count} COBOL program(s) ({scan_report.total_loc} LOC) "
+                f"and {scan_report.copybook_count} copybook(s). {len(runnable)} pure-batch module(s) can be differentially verified "
+                f"locally with GnuCOBOL; {len(guarded)} module(s) require external CICS/DB/CALL runtimes and are safely guarded."
+            ),
+            recommended_order=[
+                *[f"Verify standalone batch module: {name}" for name in runnable],
+                *[f"Hold & manually scaffold external runtime stubs: {name}" for name in guarded],
+            ],
+            shared_copybook_notes=[
+                f"Copybook present: {cp}" for cp in copybooks
+            ] or ["No shared copybooks detected in workspace."],
+            external_runtime_risks=[
+                f"{f.module_name}: {', '.join(f.unsupported_constructs)}"
+                for f in scan_report.files
+                if f.unsupported_constructs
+            ] or ["All scanned batch modules are self-contained STDIN/STDOUT programs."],
+            model="mock-offline-ci",
+            total_tokens=0,
+        )

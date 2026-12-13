@@ -1,13 +1,29 @@
 import React, { useMemo, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Code2,
+  History,
+  Loader2,
   Play,
   Sparkles,
+  Square,
   Upload,
+  XCircle,
 } from "lucide-react";
-import type { BehaviorPassport, FixtureInfo, RuleItem } from "../types";
+import type {
+  BehaviorPassport,
+  FixtureInfo,
+  LiveTestCaseRow,
+  RuleItem,
+  RuleLedger,
+  RuleLineMapping,
+  StageState,
+  StreamLogItem,
+} from "../types";
 import { CodePane } from "./CodePane";
 
 interface WorkspaceViewProps {
@@ -19,8 +35,23 @@ interface WorkspaceViewProps {
   mockLlm: boolean;
   geminiConfigured: boolean;
   running: boolean;
-  activeStep: number;
+  stageStates: StageState[];
+  stageMessage: string;
   passport: BehaviorPassport | null;
+  liveLedger: RuleLedger | null;
+  liveJavaCode: string;
+  liveTraceMatrix: RuleLineMapping[];
+  liveUnsupported: string[];
+  liveTestProgress: {
+    attempt: number;
+    completed: number;
+    total: number;
+    passed: number;
+    failed: number;
+  } | null;
+  liveTestRows: LiveTestCaseRow[];
+  streamLogs: StreamLogItem[];
+  hasSavedForModule: boolean;
   onSelectFixture: (moduleName: string) => void;
   onChangeModuleName: (name: string) => void;
   onChangeCobolSource: (src: string) => void;
@@ -28,6 +59,9 @@ interface WorkspaceViewProps {
   onToggleFuzz: (v: boolean) => void;
   onToggleMockLlm: (v: boolean) => void;
   onRun: () => void;
+  onCancelRun: () => void;
+  onLoadSaved: () => void;
+  onOpenPassportTab: () => void;
 }
 
 const PIPELINE_STEPS = [
@@ -48,8 +82,17 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   mockLlm,
   geminiConfigured,
   running,
-  activeStep,
+  stageStates,
+  stageMessage,
   passport,
+  liveLedger,
+  liveJavaCode,
+  liveTraceMatrix,
+  liveUnsupported,
+  liveTestProgress,
+  liveTestRows,
+  streamLogs,
+  hasSavedForModule,
   onSelectFixture,
   onChangeModuleName,
   onChangeCobolSource,
@@ -57,20 +100,32 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
   onToggleFuzz,
   onToggleMockLlm,
   onRun,
+  onCancelRun,
+  onLoadSaved,
+  onOpenPassportTab,
 }) => {
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null);
   const [editingCobol, setEditingCobol] = useState(false);
+  const [showLiveFeed, setShowLiveFeed] = useState(true);
 
-  const rules: RuleItem[] = passport?.rule_ledger.rules ?? [];
+  const effectiveLedger = liveLedger ?? passport?.rule_ledger ?? null;
+  const effectiveJava = liveJavaCode || passport?.final_java_code || "";
+  const effectiveTrace =
+    liveTraceMatrix.length > 0 ? liveTraceMatrix : passport?.traceability_matrix ?? [];
+  const effectiveUnsupported =
+    liveUnsupported.length > 0 ? liveUnsupported : passport?.unsupported_constructs ?? [];
+  const rules: RuleItem[] = effectiveLedger?.rules ?? [];
+
+  const cobolLineCount = cobolSource ? cobolSource.split(/\r?\n/).length : 0;
 
   const activeMapping = useMemo(() => {
-    if (!selectedRuleId || !passport) return null;
+    if (!selectedRuleId) return null;
     return (
-      passport.traceability_matrix.find(
+      effectiveTrace.find(
         (m) => m.rule_id.toUpperCase() === selectedRuleId.toUpperCase()
       ) || null
     );
-  }, [selectedRuleId, passport]);
+  }, [selectedRuleId, effectiveTrace]);
 
   const activeRule = useMemo(() => {
     if (!selectedRuleId) return null;
@@ -94,25 +149,31 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === "string") {
-        onChangeModuleName(file.name.replace(/\.(cbl|cob)$/i, "").toUpperCase());
+        onChangeModuleName(file.name.replace(/\.(cbl|cob|cpy)$/i, "").toUpperCase());
         onChangeCobolSource(reader.result);
         setEditingCobol(false);
+        setSelectedRuleId(null);
       }
     };
     reader.readAsText(file);
   };
 
+  const progressPct =
+    liveTestProgress && liveTestProgress.total > 0
+      ? Math.round((liveTestProgress.completed / liveTestProgress.total) * 100)
+      : 0;
+
   return (
     <div className="space-y-4">
       {/* Control Bar */}
-      <div className="rounded-xl bg-[#FFFDF9] border border-[#E5DDD0] p-4">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <div>
+      <div className="rounded-xl bg-[#FFFDF9] border border-[#E5DDD0] p-4 space-y-3">
+        <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+          <div className="flex flex-wrap items-end gap-3 flex-1">
+            <div className="min-w-[260px] flex-1 sm:flex-none">
               <label className="block text-[11px] uppercase tracking-wider text-[#6B5E52] mb-1">
-                Legacy COBOL Fixture / Custom Module
+                Legacy COBOL Module ({cobolLineCount} lines)
               </label>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <select
                   value={
                     fixtures.some((f) => f.module_name === selectedModule)
@@ -128,7 +189,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                       setEditingCobol(true);
                     }
                   }}
-                  className="bg-[#FAF6EF] border border-[#E5DDD0] rounded-lg px-3 py-2 text-sm text-[#1F1A17] focus:outline-none focus:border-[#B87B1E]"
+                  className="max-w-full bg-[#FAF6EF] border border-[#E5DDD0] rounded-lg px-3 py-2 text-sm text-[#1F1A17] focus:outline-none focus:border-[#B87B1E]"
                 >
                   {fixtures.map((f) => (
                     <option key={f.module_name} value={f.module_name}>
@@ -143,7 +204,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   Upload .cbl
                   <input
                     type="file"
-                    accept=".cbl,.cob,.txt"
+                    accept=".cbl,.cob,.cpy,.txt"
                     className="hidden"
                     onChange={handleFileUpload}
                   />
@@ -159,12 +220,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
-                  {editingCobol ? "Done Editing COBOL" : "Edit / Paste COBOL"}
+                  {editingCobol ? "Done Editing" : "Edit / Paste"}
                 </button>
               </div>
             </div>
 
-            <div className="min-w-[260px]">
+            <div className="min-w-[240px] flex-1 max-w-md">
               <label className="block text-[11px] uppercase tracking-wider text-[#6B5E52] mb-1">
                 Custom Test Inputs (JSON array or one per line)
               </label>
@@ -172,13 +233,13 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 type="text"
                 value={customInputsRaw}
                 onChange={(e) => onChangeCustomInputs(e.target.value)}
-                placeholder='e.g. 1000.00|30|S, 250.55|95|P'
+                placeholder="e.g. 1000.00|30|S, 250.55|95|P"
                 className="w-full bg-[#FAF6EF] border border-[#E5DDD0] rounded-lg px-3 py-2 text-xs font-mono text-[#1F1A17] placeholder:text-[#9C8D7E] focus:outline-none focus:border-[#B87B1E]"
               />
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-4">
+          <div className="flex flex-wrap items-center gap-3">
             <label className="inline-flex items-center gap-2 text-xs text-[#5C5045] cursor-pointer select-none">
               <input
                 type="checkbox"
@@ -202,47 +263,230 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
               Mock CI Mode {!geminiConfigured && "(No Key)"}
             </label>
 
-            <button
-              type="button"
-              onClick={onRun}
-              disabled={running || !cobolSource.trim()}
-              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#B87B1E] hover:bg-[#9F6815] disabled:opacity-50 text-[#FFFDF9] font-semibold text-sm transition shadow-lg shadow-[#B87B1E]/10"
-            >
-              <Play className="w-4 h-4 fill-current" />
-              {running ? "Running Pipeline..." : "Verify & Translate"}
-            </button>
+            {!running && hasSavedForModule && !passport && (
+              <button
+                type="button"
+                onClick={onLoadSaved}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#FAF6EF] border border-[#E5DDD0] hover:border-[#B87B1E] text-xs font-medium text-[#5C5045] transition"
+              >
+                <History className="w-3.5 h-3.5 text-[#B87B1E]" />
+                Load Last Saved Run
+              </button>
+            )}
+
+            {running ? (
+              <button
+                type="button"
+                onClick={onCancelRun}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#C92A2A] hover:bg-[#a82222] text-[#FFFDF9] font-semibold text-sm transition"
+              >
+                <Square className="w-3.5 h-3.5 fill-current" />
+                Stop Stream
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onRun}
+                disabled={!cobolSource.trim()}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#B87B1E] hover:bg-[#9F6815] disabled:opacity-50 text-[#FFFDF9] font-semibold text-sm transition shadow-lg shadow-[#B87B1E]/10"
+              >
+                <Play className="w-4 h-4 fill-current" />
+                Verify &amp; Translate Live
+              </button>
+            )}
           </div>
         </div>
 
-        {/* 6-Stage Progress Strip */}
-        <div className="mt-4 pt-3 border-t border-[#E5DDD0] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+        {/* Real 6-Stage Streaming Progress Strip */}
+        <div className="pt-3 border-t border-[#E5DDD0] grid grid-cols-2 sm:grid-cols-3 md:grid-cols-6 gap-2">
           {PIPELINE_STEPS.map((label, idx) => {
-            const done = !running && passport !== null;
-            const isCurrent = running && activeStep === idx;
-            const isPast = running && activeStep > idx;
+            const st = stageStates[idx] || "pending";
             return (
               <div
                 key={label}
                 className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium transition ${
-                  done || isPast
+                  st === "done"
                     ? "bg-[#2D7A4D]/10 border-[#2D7A4D]/40 text-[#2D7A4D]"
-                    : isCurrent
-                    ? "bg-[#B87B1E]/15 border-[#B87B1E] text-[#B87B1E] animate-pulse"
+                    : st === "active"
+                    ? "bg-[#B87B1E]/15 border-[#B87B1E] text-[#B87B1E]"
+                    : st === "error"
+                    ? "bg-[#C92A2A]/10 border-[#C92A2A]/40 text-[#C92A2A]"
                     : "bg-[#F6EFE4] border-[#E5DDD0] text-[#7A6C5F]"
                 }`}
               >
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                {st === "active" ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                ) : st === "error" ? (
+                  <XCircle className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                )}
                 <span className="truncate">{label}</span>
               </div>
             );
           })}
         </div>
+
+        {/* Live Telemetry & Test Stream Bar */}
+        {(running || streamLogs.length > 0 || liveTestProgress || passport) && (
+          <div className="rounded-lg bg-[#F8F3EA] border border-[#E5DDD0] p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-[#1F1A17] min-w-0">
+                <Activity
+                  className={`w-4 h-4 shrink-0 ${
+                    running ? "text-[#B87B1E] animate-pulse" : "text-[#2D7A4D]"
+                  }`}
+                />
+                <span className="font-medium truncate">
+                  {stageMessage ||
+                    (passport
+                      ? `Completed ${passport.module_name}: ${passport.passed_count}/${passport.total_count} matching (${passport.parity_rate_pct}%)`
+                      : "Ready")}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                {liveTestProgress && (
+                  <>
+                    <span className="px-2 py-0.5 rounded bg-[#FFFDF9] border border-[#E5DDD0] text-[#5C5045]">
+                      Attempt #{liveTestProgress.attempt}: {liveTestProgress.completed}/
+                      {liveTestProgress.total} ({progressPct}%)
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-[#2D7A4D]/12 text-[#2D7A4D]">
+                      {liveTestProgress.passed} match
+                    </span>
+                    {liveTestProgress.failed > 0 && (
+                      <span className="px-2 py-0.5 rounded bg-[#C92A2A]/12 text-[#C92A2A]">
+                        {liveTestProgress.failed} fail
+                      </span>
+                    )}
+                  </>
+                )}
+
+                {passport && !running && (
+                  <button
+                    type="button"
+                    onClick={onOpenPassportTab}
+                    className="px-2.5 py-0.5 rounded bg-[#B87B1E] text-[#FFFDF9] font-sans font-semibold hover:bg-[#9F6815] transition"
+                  >
+                    Open Full Passport →
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowLiveFeed((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[#FFFDF9] border border-[#E5DDD0] text-[#5C5045] hover:border-[#B87B1E]"
+                >
+                  {showLiveFeed ? (
+                    <>
+                      Hide Stream <ChevronUp className="w-3 h-3" />
+                    </>
+                  ) : (
+                    <>
+                      Show Stream <ChevronDown className="w-3 h-3" />
+                    </>
+                  )}
+                </button>
+              </div>
+            </div>
+
+            {liveTestProgress && liveTestProgress.total > 0 && (
+              <div className="w-full h-1.5 rounded-full bg-[#E5DDD0] overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-200 ${
+                    liveTestProgress.failed > 0 ? "bg-[#B87B1E]" : "bg-[#2D7A4D]"
+                  }`}
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            )}
+
+            {showLiveFeed && (streamLogs.length > 0 || liveTestRows.length > 0) && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 pt-1">
+                {/* Step Event Console */}
+                <div className="lg:col-span-5 rounded-lg bg-[#FFFDF9] border border-[#E5DDD0] p-2.5 max-h-40 overflow-y-auto font-mono text-[11px] space-y-1">
+                  {streamLogs.map((item) => (
+                    <div key={item.id} className="flex items-start gap-2 leading-4">
+                      <span className="text-[#9C8D7E] shrink-0">{item.timestamp}</span>
+                      <span
+                        className={
+                          item.level === "success"
+                            ? "text-[#2D7A4D]"
+                            : item.level === "warn"
+                            ? "text-[#B87B1E]"
+                            : item.level === "error"
+                            ? "text-[#C92A2A]"
+                            : "text-[#4F443A]"
+                        }
+                      >
+                        {item.text}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Live Case-by-Case Oracle vs Java Comparison Feed */}
+                <div className="lg:col-span-7 rounded-lg bg-[#FFFDF9] border border-[#E5DDD0] max-h-40 overflow-y-auto">
+                  {liveTestRows.length === 0 ? (
+                    <div className="p-3 text-center text-[11px] text-[#8C7D6E]">
+                      Waiting for dual GnuCOBOL vs Java 21 test executions...
+                    </div>
+                  ) : (
+                    <table className="w-full text-[11px] font-mono">
+                      <thead className="bg-[#F3ECE1] text-[#6B5E52] sticky top-0">
+                        <tr>
+                          <th className="text-left px-2 py-1">Case</th>
+                          <th className="text-left px-2 py-1">Input</th>
+                          <th className="text-left px-2 py-1">COBOL</th>
+                          <th className="text-left px-2 py-1">Java 21</th>
+                          <th className="text-right px-2 py-1">Verdict</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#EDE4D6]">
+                        {liveTestRows.slice(-18).reverse().map((row) => (
+                          <tr key={`${row.case_id}-${row.java_output}`} className="hover:bg-[#FAF6EF]">
+                            <td className="px-2 py-1 text-[#6B5E52]">{row.case_id}</td>
+                            <td className="px-2 py-1 text-[#1F1A17] truncate max-w-[140px]">
+                              {row.input_data}
+                            </td>
+                            <td className="px-2 py-1 text-[#2D7A4D] truncate max-w-[140px]">
+                              {row.cobol_output}
+                            </td>
+                            <td
+                              className={`px-2 py-1 truncate max-w-[140px] ${
+                                row.matched ? "text-[#1F1A17]" : "text-[#C92A2A]"
+                              }`}
+                            >
+                              {row.java_output}
+                            </td>
+                            <td className="px-2 py-1 text-right">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                  row.matched
+                                    ? "bg-[#2D7A4D]/12 text-[#2D7A4D]"
+                                    : "bg-[#C92A2A]/12 text-[#C92A2A]"
+                                }`}
+                              >
+                                {row.matched ? "MATCH" : "DRIFT"}
+                              </span>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Optional Editable COBOL Drawer */}
       {editingCobol && (
         <div className="rounded-xl bg-[#FFFDF9] border border-[#B87B1E]/40 p-4 space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[#B87B1E] uppercase tracking-wider">
               Edit COBOL Source ({selectedModule})
             </span>
@@ -269,7 +513,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
         <div className="lg:col-span-4">
           <CodePane
             title={`Legacy COBOL — ${selectedModule}`}
-            subtitle="GnuCOBOL Reference Oracle"
+            subtitle={`GnuCOBOL Reference Oracle · ${cobolLineCount} lines`}
             code={cobolSource}
             highlightRange={cobolHighlight}
             highlightColor="gold"
@@ -281,8 +525,8 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           />
         </div>
 
-        {/* Middle: Interactive Rule Ledger */}
-        <div className="lg:col-span-4 flex flex-col rounded-xl bg-[#FFFDF9] border border-[#E5DDD0] overflow-hidden h-[560px]">
+        {/* Middle: Interactive Rule Ledger (Streams in right after Step 2!) */}
+        <div className="lg:col-span-4 flex flex-col rounded-xl bg-[#FFFDF9] border border-[#E5DDD0] overflow-hidden h-[420px] sm:h-[480px] lg:h-[560px]">
           <div className="flex items-center justify-between px-4 py-2.5 border-b border-[#E5DDD0] bg-[#F3ECE1]">
             <div>
               <div className="text-sm font-semibold text-[#1F1A17] flex items-center gap-1.5">
@@ -299,23 +543,34 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-            {!passport ? (
+            {!effectiveLedger ? (
               <div className="h-full flex flex-col items-center justify-center text-center px-6 text-[#7A6C5F] text-xs space-y-2">
-                <Sparkles className="w-6 h-6 text-[#B87B1E]/60" />
-                <p>
-                  Click <strong className="text-[#1F1A17]">Verify &amp; Translate</strong> to extract
-                  the Rule Ledger, generate Java 21, and execute differential tests against compiled GnuCOBOL.
-                </p>
+                {stageStates[1] === "active" ? (
+                  <>
+                    <Loader2 className="w-6 h-6 text-[#B87B1E] animate-spin" />
+                    <p className="text-[#B87B1E] font-medium">
+                      Gemini is reading {cobolLineCount} lines of {selectedModule} and extracting business rules...
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-6 h-6 text-[#B87B1E]/60" />
+                    <p>
+                      Click <strong className="text-[#1F1A17]">Verify &amp; Translate Live</strong> to
+                      compile COBOL, extract rules step-by-step, generate Java 21, and stream dual parity runs live.
+                    </p>
+                  </>
+                )}
               </div>
             ) : (
               <>
-                {passport.unsupported_constructs.length > 0 && (
+                {effectiveUnsupported.length > 0 && (
                   <div className="p-2.5 rounded-lg bg-[#C92A2A]/10 border border-[#C92A2A]/40 text-xs text-[#1F1A17] space-y-1">
                     <div className="font-semibold text-[#C92A2A] flex items-center gap-1.5">
                       <AlertTriangle className="w-3.5 h-3.5" />
                       Unsupported Constructs Detected
                     </div>
-                    {passport.unsupported_constructs.map((uc, i) => (
+                    {effectiveUnsupported.map((uc, i) => (
                       <div key={i} className="text-[#5C5045] text-[11px]">
                         • {uc}
                       </div>
@@ -325,7 +580,7 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
 
                 {rules.map((rule) => {
                   const isSelected = selectedRuleId === rule.rule_id;
-                  const map = passport.traceability_matrix.find(
+                  const map = effectiveTrace.find(
                     (m) => m.rule_id.toUpperCase() === rule.rule_id.toUpperCase()
                   );
                   return (
@@ -386,16 +641,20 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
           </div>
         </div>
 
-        {/* Right: Target Java 21 */}
+        {/* Right: Target Java 21 (Populates live on Step 3 & updates live on repairs!) */}
         <div className="lg:col-span-4">
           <CodePane
             title="Target Java 21 — ParityTarget.java"
             subtitle={
               passport
                 ? `BigDecimal · ${passport.repairs_applied} bounded repair(s) applied`
-                : "Generated after Rule Ledger extraction"
+                : stageStates[4] === "active"
+                ? "Repairing Java from counterexample..."
+                : liveJavaCode
+                ? `Candidate generated (${liveJavaCode.split(/\r?\n/).length} lines) — verifying parity...`
+                : "Generated live after Rule Ledger extraction"
             }
-            code={passport?.final_java_code || ""}
+            code={effectiveJava}
             highlightRange={javaHighlight}
             highlightColor="sage"
             badgeText={
@@ -403,7 +662,12 @@ export const WorkspaceView: React.FC<WorkspaceViewProps> = ({
                 ? `L${javaHighlight[0]}–L${javaHighlight[1]}`
                 : "BigDecimal"
             }
-            emptyMessage="Run verification to generate and trace ParityTarget.java."
+            loadingText={
+              stageStates[2] === "active"
+                ? `Gemini translating ${selectedModule} into Java 21 BigDecimal...`
+                : null
+            }
+            emptyMessage="Click Verify & Translate Live to watch Java 21 appear here."
           />
         </div>
       </div>

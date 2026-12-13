@@ -183,3 +183,88 @@ export interface BaselineComparisonReport {
   cost_note: string;
   rows: SystemEvalMetrics[];
 }
+
+export interface LiveTestCaseRow {
+  case_id: string;
+  input_data: string;
+  category: string;
+  cobol_output: string;
+  java_output: string;
+  matched: boolean;
+  mismatch_reason?: string | null;
+}
+
+export type StageState = "pending" | "active" | "done" | "error";
+
+export interface StreamLogItem {
+  id: number;
+  timestamp: string;
+  level: "info" | "success" | "warn" | "error";
+  text: string;
+}
+
+export interface PipelineStreamEvent {
+  type:
+    | "stage"
+    | "log"
+    | "rule_ledger"
+    | "java_code"
+    | "java_compile"
+    | "test_progress"
+    | "repair_started"
+    | "repair_done"
+    | "complete"
+    | "error"
+    | "workspace_start"
+    | "module_start"
+    | "module_guarded"
+    | "module_done"
+    | "workspace_complete";
+  [key: string]: unknown;
+}
+
+export interface WorkspaceFileItem {
+  relative_path: string;
+  kind: "program" | "copybook" | "inputs" | "doc" | "other";
+  module_name: string;
+  loc: number;
+  paragraphs: string[];
+  copy_refs: string[];
+  call_refs: string[];
+  unsupported_constructs: string[];
+  runnable_locally: boolean;
+  io_contract_hint: string;
+  baseline_inputs: string[];
+  invalid_inputs: string[];
+  content: string;
+}
+
+export interface WorkspaceDependencyEdge {
+  source: string;
+  target: string;
+  kind: "COPY" | "CALL";
+}
+
+export interface WorkspaceBrief {
+  workspace_name: string;
+  executive_summary: string;
+  recommended_order: string[];
+  shared_copybook_notes: string[];
+  external_runtime_risks: string[];
+  model: string;
+  total_tokens: number;
+}
+
+export interface WorkspaceScanReport {
+  workspace_root: string;
+  scanned_at: string;
+  total_files: number;
+  program_count: number;
+  copybook_count: number;
+  runnable_count: number;
+  guarded_count: number;
+  total_loc: number;
+  files: WorkspaceFileItem[];
+  edges: WorkspaceDependencyEdge[];
+  brief?: WorkspaceBrief | null;
+}

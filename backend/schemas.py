@@ -233,3 +233,83 @@ class BaselineComparisonReport(BaseModel):
     active_model: str
     cost_note: str
     rows: list[SystemEvalMetrics] = Field(default_factory=list)
+
+
+class WorkspaceFileItem(BaseModel):
+    relative_path: str
+    kind: Literal["program", "copybook", "inputs", "doc", "other"]
+    module_name: str = ""
+    loc: int = 0
+    paragraphs: list[str] = Field(default_factory=list)
+    copy_refs: list[str] = Field(default_factory=list)
+    call_refs: list[str] = Field(default_factory=list)
+    unsupported_constructs: list[str] = Field(default_factory=list)
+    runnable_locally: bool = False
+    io_contract_hint: str = ""
+    baseline_inputs: list[str] = Field(default_factory=list)
+    invalid_inputs: list[str] = Field(default_factory=list)
+    content: str = ""
+
+
+class WorkspaceDependencyEdge(BaseModel):
+    source: str
+    target: str
+    kind: Literal["COPY", "CALL"]
+
+
+class WorkspaceBrief(BaseModel):
+    workspace_name: str
+    executive_summary: str
+    recommended_order: list[str] = Field(default_factory=list)
+    shared_copybook_notes: list[str] = Field(default_factory=list)
+    external_runtime_risks: list[str] = Field(default_factory=list)
+    model: str = ""
+    total_tokens: int = 0
+
+
+class WorkspaceScanReport(BaseModel):
+    workspace_root: str
+    scanned_at: str
+    total_files: int
+    program_count: int
+    copybook_count: int
+    runnable_count: int
+    guarded_count: int
+    total_loc: int
+    files: list[WorkspaceFileItem] = Field(default_factory=list)
+    edges: list[WorkspaceDependencyEdge] = Field(default_factory=list)
+    brief: WorkspaceBrief | None = None
+
+
+class WorkspacePathRequest(BaseModel):
+    directory_path: str = ""
+
+
+class UploadedWorkspaceFile(BaseModel):
+    relative_path: str
+    content: str
+
+
+class WorkspaceUploadRequest(BaseModel):
+    workspace_name: str = "Uploaded Workspace"
+    files: list[UploadedWorkspaceFile] = Field(default_factory=list)
+
+
+class WorkspaceBriefRequest(BaseModel):
+    report: WorkspaceScanReport
+    mock_llm: bool = False
+
+
+class WorkspaceBatchModule(BaseModel):
+    module_name: str
+    relative_path: str = ""
+    cobol_source: str
+    baseline_inputs: list[str] = Field(default_factory=list)
+    invalid_inputs: list[str] = Field(default_factory=list)
+
+
+class WorkspaceRunRequest(BaseModel):
+    workspace_name: str = "COBOL Workspace"
+    modules: list[WorkspaceBatchModule] = Field(default_factory=list)
+    run_fuzz: bool = True
+    mock_llm: bool = False

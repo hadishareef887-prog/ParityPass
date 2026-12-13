@@ -119,3 +119,58 @@ def test_scan_unsupported_constructs_flags_exec_sql_and_call() -> None:
     flags = scan_unsupported_constructs(cobol)
     assert any("EXEC SQL" in f for f in flags)
     assert any("CALL" in f for f in flags)
+
+
+class _FakeModelsFailover503:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def list(self):
+        return [
+            SimpleNamespace(name="models/gemini-3.5-flash-lite", supported_actions=["generateContent"]),
+            SimpleNamespace(name="models/gemini-3.1-flash-lite", supported_actions=["generateContent"]),
+            SimpleNamespace(name="models/gemini-4-hydrogen", supported_actions=["generateContent"]),
+        ]
+
+    def generate_content(self, **kwargs):
+        model = kwargs.get("model", "")
+        self.calls.append(model)
+        if model == "models/gemini-3.5-flash-lite":
+            raise RateLimitError(503, "503 UNAVAILABLE. high demand")
+        ledger = RuleLedger(
+            program_name="INV-FEE",
+            summary="Recovered via fallback model",
+            io_contract="AMOUNT|DAYS|TIER",
+            rules=[],
+            input_fields=[],
+            unsupported_constructs=[],
+            uncertainties=[],
+        )
+        return SimpleNamespace(
+            text=ledger.model_dump_json(),
+            usage_metadata=SimpleNamespace(prompt_token_count=90, candidates_token_count=40, total_token_count=130),
+        )
+
+
+def test_http_503_fails_over_to_healthy_sibling_model(tmp_path) -> None:
+    fake_models = _FakeModelsFailover503()
+    sleep_calls: list[float] = []
+    cfg = _dummy_settings(tmp_path)
+    cfg = Settings(**{**cfg.__dict__, "gemini_model": "models/gemini-3.5-flash-lite"})
+
+    client = GeminiClient(
+        settings=cfg,
+        client_factory=lambda _key: SimpleNamespace(models=fake_models),
+        backoff_delays=(1.0, 2.0, 4.0),
+        sleep_fn=lambda d: sleep_calls.append(d),
+    )
+
+    ledger, metrics = client.extract_rule_ledger("001: IDENTIFICATION DIVISION.", "INV-FEE")
+    assert ledger.program_name == "INV-FEE"
+    assert metrics.success is True
+    assert metrics.model == "models/gemini-3.1-flash-lite"
+    assert client.discover_active_model() == "models/gemini-3.1-flash-lite"
+    # Second call should go directly to the promoted healthy model without hitting 3.5-flash-lite again
+    ledger2, metrics2 = client.extract_rule_ledger("001: IDENTIFICATION DIVISION.", "INV-FEE")
+    assert metrics2.model == "models/gemini-3.1-flash-lite"
+    assert fake_models.calls[-1] == "models/gemini-3.1-flash-lite"

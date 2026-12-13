@@ -80,6 +80,7 @@ class Settings:
     cobol_cmd: str
     java_cmd: str
     javac_cmd: str
+    gemini_timeout_ms: int = 45000
 
     @property
     def jacoco_ready(self) -> bool:
@@ -117,6 +118,12 @@ def get_settings() -> Settings:
     if ENV_PATH.exists():
         load_dotenv(dotenv_path=ENV_PATH, override=False)
 
+    raw_timeout = os.getenv("GEMINI_TIMEOUT_MS", "").strip()
+    try:
+        gemini_timeout_ms = int(raw_timeout) if raw_timeout else 45000
+    except ValueError:
+        gemini_timeout_ms = 45000
+
     return Settings(
         project_root=PROJECT_ROOT,
         fixtures_dir=PROJECT_ROOT / "fixtures",
@@ -129,4 +136,5 @@ def get_settings() -> Settings:
         cobol_cmd=_detect_cobol_cmd(),
         java_cmd=_detect_java_tool("java"),
         javac_cmd=_detect_java_tool("javac"),
+        gemini_timeout_ms=gemini_timeout_ms,
     )

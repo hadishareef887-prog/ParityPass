@@ -1,0 +1,520 @@
+>>SOURCE FORMAT IS FREE
+*> =====================================================================
+*> ParityPass Synthetic Fixture: PAYROLL-CALC.cbl
+*> Purpose : Multi-State Payroll Gross-to-Net, Progressive Federal/State
+*>           Tax, FICA Wage-Cap & 401(k) Engine (MIT License, Team Nexus)
+*> Contract: STDIN  "RATE|HOURS|STATE|FILING|YTD_GROSS|PCT_401K|DEPENDENTS"
+*>           STDOUT "OK|GROSS|OVT|FED_TAX|STATE_TAX|FICA|RET_401K|NET|TAGS"
+*>           or     "ERR|INVALID_INPUT" with return-code 1
+*> Note    : Synthetic test module using illustrative progressive rates;
+*>           contrasts COBOL truncation (no ROUNDED) vs ROUNDED rounding.
+*> =====================================================================
+IDENTIFICATION DIVISION.
+PROGRAM-ID. PAYROLL-CALC.
+
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-INPUT-BUFFER.
+   05 WS-INPUT-LINE        PIC X(256) VALUE SPACES.
+   05 WS-PIPE-COUNT        PIC 9(4)   VALUE 0.
+   05 WS-F1-RATE-STR       PIC X(40)  VALUE SPACES.
+   05 WS-F2-HRS-STR        PIC X(40)  VALUE SPACES.
+   05 WS-F3-STATE-STR      PIC X(40)  VALUE SPACES.
+   05 WS-F4-FILING-STR     PIC X(40)  VALUE SPACES.
+   05 WS-F5-YTD-STR        PIC X(40)  VALUE SPACES.
+   05 WS-F6-401K-STR       PIC X(40)  VALUE SPACES.
+   05 WS-F7-DEP-STR        PIC X(40)  VALUE SPACES.
+
+01 WS-TRIMMED-FIELDS.
+   05 WS-T1-RATE           PIC X(40)  VALUE SPACES.
+   05 WS-T2-HRS            PIC X(40)  VALUE SPACES.
+   05 WS-T3-STATE          PIC X(40)  VALUE SPACES.
+   05 WS-T4-FILING         PIC X(40)  VALUE SPACES.
+   05 WS-T5-YTD            PIC X(40)  VALUE SPACES.
+   05 WS-T6-401K           PIC X(40)  VALUE SPACES.
+   05 WS-T7-DEP            PIC X(40)  VALUE SPACES.
+
+01 WS-RAW-NUMS.
+   05 WS-RATE-RAW          PIC S9(7)V9(4) VALUE 0.
+   05 WS-HRS-RAW           PIC S9(6)V9(4) VALUE 0.
+   05 WS-YTD-RAW           PIC S9(9)V9(4) VALUE 0.
+   05 WS-401K-RAW          PIC S9(5)V9(4) VALUE 0.
+   05 WS-DEP-RAW           PIC S9(5)V9(4) VALUE 0.
+
+01 WS-VALID-INPUTS.
+   05 WS-BASE-RATE         PIC S9(5)V99   COMP-3 VALUE 0.
+   05 WS-HOURS             PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-STATE             PIC X(2)       VALUE SPACES.
+   05 WS-FILING            PIC X(1)       VALUE SPACE.
+   05 WS-YTD-GROSS         PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-PCT-401K          PIC S9(2)      COMP-3 VALUE 0.
+   05 WS-DEPENDENTS        PIC S9(2)      COMP-3 VALUE 0.
+
+01 WS-EARNINGS-WORK.
+   05 WS-REG-HRS           PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-OT15-HRS          PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-DT20-HRS          PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-DT-CUTOFF         PIC S9(3)V99   COMP-3 VALUE 60.00.
+   05 WS-REG-PAY           PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-OT15-PAY          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-DT20-PAY          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-OVERTIME-PAY      PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-GROSS-PAY         PIC S9(8)V99   COMP-3 VALUE 0.
+
+01 WS-PRETAX-WORK.
+   05 WS-RET-401K          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-401K-MAX          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-EXEMPT-DED        PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-TAXABLE-PAY       PIC S9(8)V99   COMP-3 VALUE 0.
+
+01 WS-FICA-WORK.
+   05 WS-SS-CAP            PIC S9(7)V99   COMP-3 VALUE 168600.00.
+   05 WS-SS-REMAINING      PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-SS-TAXABLE        PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-SS-TAX            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-MED-BASE-TAX      PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-MED-SUR-THRESH    PIC S9(7)V99   COMP-3 VALUE 200000.00.
+   05 WS-NEW-YTD           PIC S9(9)V99   COMP-3 VALUE 0.
+   05 WS-ADD-MED-TAXABLE   PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-ADD-MED-TAX       PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-FICA-TOTAL        PIC S9(7)V99   COMP-3 VALUE 0.
+
+01 WS-TAX-WORK.
+   05 WS-FED-TAX           PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-STATE-TAX         PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-CA-SDI-CAP        PIC S9(7)V99   COMP-3 VALUE 153164.00.
+   05 WS-CA-SDI-TAXABLE    PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-CA-SDI            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-SLICE             PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-BRK1-LIM          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-BRK2-LIM          PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-BRK3-LIM          PIC S9(7)V99   COMP-3 VALUE 0.
+
+01 WS-NET-WORK.
+   05 WS-TOTAL-DED         PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-MAX-DED-CAP       PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-EXCESS-DED        PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-NET-PAY           PIC S9(8)V99   COMP-3 VALUE 0.
+
+01 WS-DISP-FIELDS.
+   05 WS-GROSS-DISP        PIC Z(7)9.99.
+   05 WS-OVT-DISP          PIC Z(7)9.99.
+   05 WS-FED-DISP          PIC Z(7)9.99.
+   05 WS-STATE-DISP        PIC Z(7)9.99.
+   05 WS-FICA-DISP         PIC Z(7)9.99.
+   05 WS-401K-DISP         PIC Z(7)9.99.
+   05 WS-NET-DISP          PIC Z(7)9.99.
+   05 WS-RULE-TAG          PIC X(64)      VALUE "R02".
+
+PROCEDURE DIVISION.
+0000-MAIN-PAYROLL.
+    PERFORM 1000-PARSE-PAYROLL-INPUT
+    PERFORM 1100-VALIDATE-PAYROLL-RANGES
+    PERFORM 2000-CALC-REGULAR-OVERTIME
+    PERFORM 3000-CALC-PRETAX-401K
+    PERFORM 4000-CALC-FICA-WAGE-CAPS
+    PERFORM 5000-CALC-TAXABLE-BASE
+    PERFORM 5100-CALC-FEDERAL-BRACKETS
+    PERFORM 6000-CALC-STATE-TAXES
+    PERFORM 7000-LOW-WAGE-NET-GUARD
+    PERFORM 8000-RECONCILE-AND-EMIT
+    MOVE 0 TO RETURN-CODE
+    STOP RUN.
+
+*> =====================================================================
+*> R-01: Input Validation & Guard (7 fields, state/filing enums, ranges)
+*> =====================================================================
+1000-PARSE-PAYROLL-INPUT.
+    ACCEPT WS-INPUT-LINE FROM SYSIN
+    INSPECT WS-INPUT-LINE TALLYING WS-PIPE-COUNT FOR ALL "|"
+    IF WS-PIPE-COUNT NOT = 6
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    UNSTRING WS-INPUT-LINE DELIMITED BY "|"
+        INTO WS-F1-RATE-STR
+             WS-F2-HRS-STR
+             WS-F3-STATE-STR
+             WS-F4-FILING-STR
+             WS-F5-YTD-STR
+             WS-F6-401K-STR
+             WS-F7-DEP-STR
+    END-UNSTRING
+
+    MOVE FUNCTION TRIM(WS-F1-RATE-STR)   TO WS-T1-RATE
+    MOVE FUNCTION TRIM(WS-F2-HRS-STR)    TO WS-T2-HRS
+    MOVE FUNCTION TRIM(WS-F3-STATE-STR)  TO WS-T3-STATE
+    MOVE FUNCTION TRIM(WS-F4-FILING-STR) TO WS-T4-FILING
+    MOVE FUNCTION TRIM(WS-F5-YTD-STR)    TO WS-T5-YTD
+    MOVE FUNCTION TRIM(WS-F6-401K-STR)   TO WS-T6-401K
+    MOVE FUNCTION TRIM(WS-F7-DEP-STR)    TO WS-T7-DEP
+
+    IF WS-T1-RATE = SPACES OR WS-T2-HRS = SPACES
+        OR WS-T3-STATE = SPACES OR WS-T4-FILING = SPACES
+        OR WS-T5-YTD = SPACES OR WS-T6-401K = SPACES
+        OR WS-T7-DEP = SPACES
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF FUNCTION TEST-NUMVAL(WS-T1-RATE) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T2-HRS) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T5-YTD) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T6-401K) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T7-DEP) NOT = 0
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF FUNCTION LENGTH(FUNCTION TRIM(WS-F3-STATE-STR)) NOT = 2
+        OR FUNCTION LENGTH(FUNCTION TRIM(WS-F4-FILING-STR)) NOT = 1
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-RATE-RAW = FUNCTION NUMVAL(WS-T1-RATE)
+    COMPUTE WS-HRS-RAW  = FUNCTION NUMVAL(WS-T2-HRS)
+    MOVE WS-T3-STATE(1:2)  TO WS-STATE
+    MOVE WS-T4-FILING(1:1) TO WS-FILING
+    COMPUTE WS-YTD-RAW  = FUNCTION NUMVAL(WS-T5-YTD)
+    COMPUTE WS-401K-RAW = FUNCTION NUMVAL(WS-T6-401K)
+    COMPUTE WS-DEP-RAW  = FUNCTION NUMVAL(WS-T7-DEP).
+
+1100-VALIDATE-PAYROLL-RANGES.
+    IF WS-RATE-RAW < 7.25 OR WS-RATE-RAW > 500.00
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-HRS-RAW < 0 OR WS-HRS-RAW > 120.00
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-STATE NOT = "CA" AND WS-STATE NOT = "NY"
+        AND WS-STATE NOT = "TX" AND WS-STATE NOT = "WA"
+        AND WS-STATE NOT = "FL"
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-FILING NOT = "S" AND WS-FILING NOT = "M"
+        AND WS-FILING NOT = "H"
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-YTD-RAW < 0 OR WS-YTD-RAW > 9999999.99
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-401K-RAW < 0 OR WS-401K-RAW > 50
+        OR WS-401K-RAW NOT = FUNCTION INTEGER(WS-401K-RAW)
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-DEP-RAW < 0 OR WS-DEP-RAW > 15
+        OR WS-DEP-RAW NOT = FUNCTION INTEGER(WS-DEP-RAW)
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-BASE-RATE ROUNDED = WS-RATE-RAW
+    IF WS-BASE-RATE NOT = WS-RATE-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-HOURS ROUNDED = WS-HRS-RAW
+    IF WS-HOURS NOT = WS-HRS-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-YTD-GROSS ROUNDED = WS-YTD-RAW
+    IF WS-YTD-GROSS NOT = WS-YTD-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-PCT-401K = WS-401K-RAW
+    COMPUTE WS-DEPENDENTS = WS-DEP-RAW
+    MOVE "R02" TO WS-RULE-TAG.
+
+*> =====================================================================
+*> R-02: Regular, 1.5x Overtime & 2.0x Double-Time (CA >50h, others >60h)
+*> =====================================================================
+2000-CALC-REGULAR-OVERTIME.
+    MOVE 60.00 TO WS-DT-CUTOFF
+    IF WS-STATE = "CA"
+        MOVE 50.00 TO WS-DT-CUTOFF
+    END-IF
+
+    MOVE 0 TO WS-REG-HRS
+    MOVE 0 TO WS-OT15-HRS
+    MOVE 0 TO WS-DT20-HRS
+
+    IF WS-HOURS <= 40.00
+        MOVE WS-HOURS TO WS-REG-HRS
+    ELSE
+        MOVE 40.00 TO WS-REG-HRS
+        IF WS-HOURS <= WS-DT-CUTOFF
+            COMPUTE WS-OT15-HRS = WS-HOURS - 40.00
+            PERFORM 8100-TAG-R02OT
+        ELSE
+            COMPUTE WS-OT15-HRS = WS-DT-CUTOFF - 40.00
+            COMPUTE WS-DT20-HRS = WS-HOURS - WS-DT-CUTOFF
+            PERFORM 8110-TAG-R02DT
+        END-IF
+    END-IF
+
+    COMPUTE WS-REG-PAY  ROUNDED = WS-REG-HRS  * WS-BASE-RATE
+    COMPUTE WS-OT15-PAY ROUNDED = WS-OT15-HRS * WS-BASE-RATE * 1.50
+    COMPUTE WS-DT20-PAY ROUNDED = WS-DT20-HRS * WS-BASE-RATE * 2.00
+    COMPUTE WS-OVERTIME-PAY = WS-OT15-PAY + WS-DT20-PAY
+    COMPUTE WS-GROSS-PAY    = WS-REG-PAY + WS-OVERTIME-PAY.
+
+*> =====================================================================
+*> R-03: Pre-Tax 401(k) Deferral (TRUNCATED without ROUNDED, 50% cap)
+*> =====================================================================
+3000-CALC-PRETAX-401K.
+    MOVE 0 TO WS-RET-401K
+    IF WS-PCT-401K > 0 AND WS-GROSS-PAY > 0
+        *> Intentional COBOL truncation without ROUNDED
+        COMPUTE WS-RET-401K = WS-GROSS-PAY * (WS-PCT-401K / 100)
+        COMPUTE WS-401K-MAX = WS-GROSS-PAY * 0.50
+        IF WS-RET-401K > WS-401K-MAX
+            MOVE WS-401K-MAX TO WS-RET-401K
+        END-IF
+        IF WS-RET-401K > 23500.00
+            MOVE 23500.00 TO WS-RET-401K
+        END-IF
+        PERFORM 8120-TAG-R03
+    END-IF.
+
+*> =====================================================================
+*> R-04: FICA Social Security (6.2% up to $168,600) + Medicare (1.45% + 0.9%)
+*> =====================================================================
+4000-CALC-FICA-WAGE-CAPS.
+    MOVE 0 TO WS-SS-TAX
+    MOVE 0 TO WS-MED-BASE-TAX
+    MOVE 0 TO WS-ADD-MED-TAX
+
+    IF WS-YTD-GROSS < WS-SS-CAP AND WS-GROSS-PAY > 0
+        COMPUTE WS-SS-REMAINING = WS-SS-CAP - WS-YTD-GROSS
+        IF WS-GROSS-PAY <= WS-SS-REMAINING
+            MOVE WS-GROSS-PAY TO WS-SS-TAXABLE
+        ELSE
+            MOVE WS-SS-REMAINING TO WS-SS-TAXABLE
+            PERFORM 8130-TAG-R04C
+        END-IF
+        COMPUTE WS-SS-TAX ROUNDED = WS-SS-TAXABLE * 0.062
+    ELSE
+        IF WS-YTD-GROSS >= WS-SS-CAP
+            PERFORM 8130-TAG-R04C
+        END-IF
+    END-IF
+
+    COMPUTE WS-MED-BASE-TAX ROUNDED = WS-GROSS-PAY * 0.0145
+
+    MOVE 200000.00 TO WS-MED-SUR-THRESH
+    IF WS-FILING = "M"
+        MOVE 250000.00 TO WS-MED-SUR-THRESH
+    END-IF
+
+    COMPUTE WS-NEW-YTD = WS-YTD-GROSS + WS-GROSS-PAY
+    IF WS-NEW-YTD > WS-MED-SUR-THRESH AND WS-GROSS-PAY > 0
+        IF WS-YTD-GROSS >= WS-MED-SUR-THRESH
+            MOVE WS-GROSS-PAY TO WS-ADD-MED-TAXABLE
+        ELSE
+            COMPUTE WS-ADD-MED-TAXABLE = WS-NEW-YTD - WS-MED-SUR-THRESH
+        END-IF
+        COMPUTE WS-ADD-MED-TAX ROUNDED = WS-ADD-MED-TAXABLE * 0.009
+        PERFORM 8140-TAG-R04M
+    END-IF
+
+    COMPUTE WS-FICA-TOTAL = WS-SS-TAX + WS-MED-BASE-TAX + WS-ADD-MED-TAX.
+
+*> =====================================================================
+*> R-05: Taxable Wage Base After 401(k) & Dependent Allowances ($45/dep)
+*> =====================================================================
+5000-CALC-TAXABLE-BASE.
+    COMPUTE WS-EXEMPT-DED = WS-DEPENDENTS * 45.00
+    COMPUTE WS-TAXABLE-PAY = WS-GROSS-PAY - WS-RET-401K - WS-EXEMPT-DED
+    IF WS-TAXABLE-PAY < 0
+        MOVE 0 TO WS-TAXABLE-PAY
+    END-IF.
+
+*> =====================================================================
+*> R-06: 4-Tier Progressive Federal Income Tax by Filing Status (S/M/H)
+*> =====================================================================
+5100-CALC-FEDERAL-BRACKETS.
+    MOVE 0 TO WS-FED-TAX
+    EVALUATE WS-FILING
+        WHEN "S"
+            MOVE 450.00  TO WS-BRK1-LIM
+            MOVE 1800.00 TO WS-BRK2-LIM
+            MOVE 3800.00 TO WS-BRK3-LIM
+        WHEN "M"
+            MOVE 900.00  TO WS-BRK1-LIM
+            MOVE 3600.00 TO WS-BRK2-LIM
+            MOVE 7400.00 TO WS-BRK3-LIM
+        WHEN "H"
+            MOVE 680.00  TO WS-BRK1-LIM
+            MOVE 2500.00 TO WS-BRK2-LIM
+            MOVE 5200.00 TO WS-BRK3-LIM
+    END-EVALUATE
+
+    IF WS-TAXABLE-PAY > WS-BRK3-LIM
+        COMPUTE WS-SLICE = WS-TAXABLE-PAY - WS-BRK3-LIM
+        COMPUTE WS-FED-TAX ROUNDED = WS-FED-TAX + (WS-SLICE * 0.32)
+        MOVE WS-BRK3-LIM TO WS-SLICE
+    ELSE
+        MOVE WS-TAXABLE-PAY TO WS-SLICE
+    END-IF
+
+    IF WS-SLICE > WS-BRK2-LIM
+        COMPUTE WS-FED-TAX ROUNDED = WS-FED-TAX + ((WS-SLICE - WS-BRK2-LIM) * 0.24)
+        MOVE WS-BRK2-LIM TO WS-SLICE
+    END-IF
+
+    IF WS-SLICE > WS-BRK1-LIM
+        COMPUTE WS-FED-TAX ROUNDED = WS-FED-TAX + ((WS-SLICE - WS-BRK1-LIM) * 0.12)
+        MOVE WS-BRK1-LIM TO WS-SLICE
+    END-IF
+
+    IF WS-SLICE > 0
+        COMPUTE WS-FED-TAX ROUNDED = WS-FED-TAX + (WS-SLICE * 0.10)
+    END-IF.
+
+*> =====================================================================
+*> R-07: State Income Tax + CA SDI (Truncated State Tax on Taxable Wages)
+*> =====================================================================
+6000-CALC-STATE-TAXES.
+    MOVE 0 TO WS-STATE-TAX
+    MOVE 0 TO WS-CA-SDI
+
+    EVALUATE WS-STATE
+        WHEN "TX"
+            MOVE 0 TO WS-STATE-TAX
+        WHEN "WA"
+            MOVE 0 TO WS-STATE-TAX
+        WHEN "FL"
+            MOVE 0 TO WS-STATE-TAX
+        WHEN "CA"
+            IF WS-TAXABLE-PAY <= 1500.00
+                COMPUTE WS-STATE-TAX = WS-TAXABLE-PAY * 0.040
+            ELSE
+                IF WS-TAXABLE-PAY <= 4000.00
+                    COMPUTE WS-STATE-TAX =
+                        (1500.00 * 0.040) + ((WS-TAXABLE-PAY - 1500.00) * 0.070)
+                ELSE
+                    COMPUTE WS-STATE-TAX =
+                        (1500.00 * 0.040) + (2500.00 * 0.070)
+                        + ((WS-TAXABLE-PAY - 4000.00) * 0.093)
+                END-IF
+            END-IF
+            IF WS-YTD-GROSS < WS-CA-SDI-CAP AND WS-GROSS-PAY > 0
+                IF (WS-YTD-GROSS + WS-GROSS-PAY) <= WS-CA-SDI-CAP
+                    MOVE WS-GROSS-PAY TO WS-CA-SDI-TAXABLE
+                ELSE
+                    COMPUTE WS-CA-SDI-TAXABLE = WS-CA-SDI-CAP - WS-YTD-GROSS
+                END-IF
+                COMPUTE WS-CA-SDI ROUNDED = WS-CA-SDI-TAXABLE * 0.011
+                ADD WS-CA-SDI TO WS-STATE-TAX
+            END-IF
+            PERFORM 8150-TAG-R07CA
+        WHEN "NY"
+            IF WS-TAXABLE-PAY <= 1200.00
+                COMPUTE WS-STATE-TAX = WS-TAXABLE-PAY * 0.045
+            ELSE
+                IF WS-TAXABLE-PAY <= 3500.00
+                    COMPUTE WS-STATE-TAX =
+                        (1200.00 * 0.045) + ((WS-TAXABLE-PAY - 1200.00) * 0.0633)
+                ELSE
+                    COMPUTE WS-STATE-TAX =
+                        (1200.00 * 0.045) + (2300.00 * 0.0633)
+                        + ((WS-TAXABLE-PAY - 3500.00) * 0.0882)
+                END-IF
+            END-IF
+            PERFORM 8160-TAG-R07NY
+    END-EVALUATE.
+
+*> =====================================================================
+*> R-08: Protective Net-Pay Guard (If total deductions > 85% of gross, clamp 401k)
+*> =====================================================================
+7000-LOW-WAGE-NET-GUARD.
+    COMPUTE WS-TOTAL-DED = WS-RET-401K + WS-FED-TAX + WS-STATE-TAX + WS-FICA-TOTAL
+    COMPUTE WS-MAX-DED-CAP ROUNDED = WS-GROSS-PAY * 0.85
+
+    IF WS-GROSS-PAY > 0 AND WS-TOTAL-DED > WS-MAX-DED-CAP
+        COMPUTE WS-EXCESS-DED = WS-TOTAL-DED - WS-MAX-DED-CAP
+        IF WS-EXCESS-DED >= WS-RET-401K
+            MOVE 0 TO WS-RET-401K
+        ELSE
+            SUBTRACT WS-EXCESS-DED FROM WS-RET-401K
+        END-IF
+        PERFORM 8170-TAG-R08G
+    END-IF.
+
+*> =====================================================================
+*> R-09 / R-10: Net Pay Reconciliation & Canonical Output Format
+*> =====================================================================
+8000-RECONCILE-AND-EMIT.
+    COMPUTE WS-NET-PAY = WS-GROSS-PAY - WS-RET-401K - WS-FED-TAX
+                       - WS-STATE-TAX - WS-FICA-TOTAL
+    IF WS-NET-PAY < 0
+        MOVE 0 TO WS-NET-PAY
+    END-IF
+
+    MOVE WS-GROSS-PAY    TO WS-GROSS-DISP
+    MOVE WS-OVERTIME-PAY TO WS-OVT-DISP
+    MOVE WS-FED-TAX      TO WS-FED-DISP
+    MOVE WS-STATE-TAX    TO WS-STATE-DISP
+    MOVE WS-FICA-TOTAL   TO WS-FICA-DISP
+    MOVE WS-RET-401K     TO WS-401K-DISP
+    MOVE WS-NET-PAY      TO WS-NET-DISP
+
+    DISPLAY "OK|"
+        FUNCTION TRIM(WS-GROSS-DISP) "|"
+        FUNCTION TRIM(WS-OVT-DISP) "|"
+        FUNCTION TRIM(WS-FED-DISP) "|"
+        FUNCTION TRIM(WS-STATE-DISP) "|"
+        FUNCTION TRIM(WS-FICA-DISP) "|"
+        FUNCTION TRIM(WS-401K-DISP) "|"
+        FUNCTION TRIM(WS-NET-DISP) "|"
+        FUNCTION TRIM(WS-RULE-TAG).
+
+8100-TAG-R02OT.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+OT15"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8110-TAG-R02DT.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+DT20"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8120-TAG-R03.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+401K"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8130-TAG-R04C.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+SSCAP"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8140-TAG-R04M.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+MEDSUR"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8150-TAG-R07CA.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+CA"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8160-TAG-R07NY.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+NY"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8170-TAG-R08G.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+GUARD"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+9000-FAIL-INVALID.
+    DISPLAY "ERR|INVALID_INPUT"
+    MOVE 1 TO RETURN-CODE
+    STOP RUN.

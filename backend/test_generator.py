@@ -141,37 +141,109 @@ def generate_test_suite(
                     f"Seeded property case (seed={seed}, #{idx + 1})",
                 )
     else:
-        # Generic fallback when custom COBOL has non-3-field schema
-        if run_fuzz:
+        # Multi-field (e.g., 7-field LOAN-AMORT / PAYROLL-CALC) deterministic boundaries + fuzz
+        def _default_val(field: InputFieldSpec) -> str:
+            if field.field_type == "enum" and field.allowed_values:
+                return field.allowed_values[0]
+            if field.field_type == "integer":
+                lo = int(field.min_value if field.min_value is not None else 0)
+                hi = int(field.max_value if field.max_value is not None else max(lo + 10, 100))
+                mid = (lo + hi) // 2
+                if field.thresholds:
+                    mid = int(field.thresholds[len(field.thresholds) // 2])
+                return str(max(lo, min(hi, mid)))
+            if field.field_type == "decimal":
+                lo = float(field.min_value if field.min_value is not None else 1.0)
+                hi = float(field.max_value if field.max_value is not None else max(lo + 100.0, 1000.0))
+                mid = round((lo + hi) / 2.0, 2)
+                if field.thresholds:
+                    mid = float(field.thresholds[len(field.thresholds) // 2])
+                return _format_decimal(max(lo, min(hi, mid)))
+            return "SAMPLE"
+
+        anchor_parts: list[str] = []
+        if cases and "|" in cases[0].input_data:
+            cand = [p.strip() for p in cases[0].input_data.split("|")]
+            if len(cand) == len(fields):
+                anchor_parts = cand
+        if not anchor_parts:
+            anchor_parts = [_default_val(f) for f in fields]
+
+        # Sweep every field's thresholds, bounds, and enums individually around the valid anchor
+        for f_idx, field in enumerate(fields):
+            if field.field_type == "enum":
+                for val in field.allowed_values:
+                    mutated = list(anchor_parts)
+                    mutated[f_idx] = val
+                    _add("|".join(mutated), "boundary", f"Enum sweep {field.name}={val}")
+            elif field.field_type == "integer":
+                lo = int(field.min_value if field.min_value is not None else 0)
+                hi = int(field.max_value if field.max_value is not None else 9999)
+                sweep_vals = {lo, hi}
+                for t in field.thresholds:
+                    ti = int(round(t))
+                    for d in (-1, 0, 1):
+                        if lo <= ti + d <= hi:
+                            sweep_vals.add(ti + d)
+                for iv in sorted(sweep_vals):
+                    mutated = list(anchor_parts)
+                    mutated[f_idx] = str(iv)
+                    _add("|".join(mutated), "boundary", f"Integer threshold/bound {field.name}={iv}")
+            elif field.field_type == "decimal":
+                lo = float(field.min_value if field.min_value is not None else 0.0)
+                hi = float(field.max_value if field.max_value is not None else 999999.99)
+                sweep_vals = {round(lo, 2), round(hi, 2)}
+                for t in field.thresholds:
+                    for d in (-0.01, 0.0, 0.01):
+                        v = round(float(t) + d, 2)
+                        if lo <= v <= hi:
+                            sweep_vals.add(v)
+                for dv in sorted(sweep_vals):
+                    mutated = list(anchor_parts)
+                    mutated[f_idx] = _format_decimal(dv)
+                    _add("|".join(mutated), "rounding" if (int(round(dv * 100)) % 10 != 0) else "boundary", f"Decimal threshold/bound {field.name}={dv:.2f}")
+
+        if run_fuzz and fields:
             rng = random.Random(seed)
-            for idx in range(min(15, fuzz_count)):
+            for idx in range(min(16, fuzz_count)):
                 parts: list[str] = []
                 for field in fields:
                     if field.field_type == "enum" and field.allowed_values:
                         parts.append(rng.choice(field.allowed_values))
                     elif field.field_type == "integer":
-                        lo = int(field.min_value or 0)
-                        hi = int(min(200, field.max_value or 200))
+                        lo = int(field.min_value if field.min_value is not None else 0)
+                        hi = int(min(500, field.max_value if field.max_value is not None else 200))
                         parts.append(str(rng.randint(lo, max(lo, hi))))
                     else:
-                        lo = float(field.min_value or 1.0)
-                        hi = float(min(5000.0, field.max_value or 5000.0))
+                        lo = max(1.0, float(field.min_value if field.min_value is not None else 1.0))
+                        hi = float(min(250000.0, field.max_value if field.max_value is not None else 5000.0))
                         parts.append(f"{rng.uniform(lo, max(lo + 1.0, hi)):.2f}")
                 if parts:
-                    _add("|".join(parts), "generated", f"Generic seeded case #{idx + 1}")
+                    _add("|".join(parts), "generated", f"Multi-field seeded property case #{idx + 1}")
 
     # 5. Invalid / malformed cases
-    default_invalids = [
-        "0.00|15|S",
-        "-50.00|15|S",
-        "1000.00|-1|S",
-        "1000.00|30|X",
-        "abc|30|S",
-        "1000.00|30.5|S",
-        "1000.00|30",
-        "1000.00|30|S|EXTRA",
-    ]
-    for inp in (list(invalid_inputs) or default_invalids):
+    if invalid_inputs:
+        effective_invalids = list(invalid_inputs)
+    elif len(fields) == 3:
+        effective_invalids = [
+            "0.00|15|S",
+            "-50.00|15|S",
+            "1000.00|-1|S",
+            "1000.00|30|X",
+            "abc|30|S",
+            "1000.00|30.5|S",
+            "1000.00|30",
+            "1000.00|30|S|EXTRA",
+        ]
+    else:
+        n_f = max(1, len(fields))
+        bad_row = "|".join(["abc"] * n_f)
+        short_row = "|".join(["10"] * max(1, n_f - 1))
+        long_row = "|".join(["10"] * (n_f + 1))
+        neg_row = "|".join(["-1"] * n_f)
+        effective_invalids = [bad_row, short_row, long_row, neg_row]
+
+    for inp in effective_invalids:
         _add(inp, "invalid", "Invalid / malformed input guard verification")
 
     # 6. User-supplied custom inputs

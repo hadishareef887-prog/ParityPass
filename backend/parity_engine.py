@@ -5,8 +5,9 @@ from __future__ import annotations
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable
 
-from backend.cobol_runner import CobolExecResult, run_cobol_suite
+from backend.cobol_runner import CobolCompileResult, CobolExecResult, run_cobol_binary, run_cobol_suite
 from backend.config import Settings, get_settings
 from backend.gemini_client import GeminiAPIError, build_rule_line_map, number_cobol_lines
 from backend.java_runner import JavaExecResult, run_java_suite
@@ -133,11 +134,17 @@ def run_differential_parity(
     program_name: str = "module",
     max_repairs: int = MAX_REPAIRS,
     settings: Settings | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+    cobol_precompiled: tuple[CobolCompileResult, Path] | None = None,
 ) -> ParityEngineOutcome:
     """Compile and execute COBOL (oracle) vs Java, running bounded repair on failures."""
     cfg = settings or get_settings()
     inputs = [tc.input_data for tc in test_cases]
     numbered_cobol = number_cobol_lines(cobol_source)
+
+    def _emit(ev: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev)
 
     with tempfile.TemporaryDirectory(prefix="paritypass_engine_") as tmp:
         tmp_path = Path(tmp)
@@ -168,15 +175,69 @@ def run_differential_parity(
                 error_detail=cobol_comp.stderr,
             )
 
+        _emit({
+            "type": "log",
+            "stage": 3,
+            "message": f"GnuCOBOL oracle executed {len(cobol_execs)} baseline/boundary/fuzz inputs ({cobol_comp.compile_ms}ms compile).",
+        })
+
+        def _run_java_streaming(attempt_num: int, java_src: str, work_sub: Path):
+            total_n = len(test_cases)
+            pass_counter = 0
+            fail_counter = 0
+            batch_buffer: list[dict[str, Any]] = []
+            batch_stride = max(1, min(4, total_n // 12 or 1))
+
+            def _on_case(done_cnt: int, tot_cnt: int, idx: int, j_res: JavaExecResult) -> None:
+                nonlocal pass_counter, fail_counter
+                tc = test_cases[idx]
+                c_res = cobol_execs[idx]
+                ok, reason = compare_outputs(c_res, j_res)
+                if ok:
+                    pass_counter += 1
+                else:
+                    fail_counter += 1
+                batch_buffer.append({
+                    "case_id": tc.case_id,
+                    "input_data": tc.input_data,
+                    "category": tc.category,
+                    "cobol_output": c_res.stdout,
+                    "java_output": j_res.stdout,
+                    "matched": ok,
+                    "mismatch_reason": reason,
+                })
+                if len(batch_buffer) >= batch_stride or done_cnt == tot_cnt or not ok:
+                    _emit({
+                        "type": "test_progress",
+                        "attempt": attempt_num,
+                        "completed": done_cnt,
+                        "total": tot_cnt,
+                        "passed": pass_counter,
+                        "failed": fail_counter,
+                        "cases": list(batch_buffer),
+                    })
+                    batch_buffer.clear()
+
+            j_comp, j_execs, cov = run_java_suite(
+                java_src,
+                inputs,
+                work_dir=work_sub,
+                collect_coverage=True,
+                settings=cfg,
+                on_case_done=_on_case if on_event is not None else None,
+            )
+            _emit({
+                "type": "java_compile",
+                "attempt": attempt_num,
+                "success": j_comp.success,
+                "compile_ms": j_comp.compile_ms,
+                "stderr": "" if j_comp.success else j_comp.stderr[:400],
+            })
+            return j_comp, j_execs, cov
+
         current_java = initial_java_code
         attempt_dir = tmp_path / "java_attempt_0"
-        j_comp, j_execs, coverage = run_java_suite(
-            current_java,
-            inputs,
-            work_dir=attempt_dir,
-            collect_coverage=True,
-            settings=cfg,
-        )
+        j_comp, j_execs, coverage = _run_java_streaming(0, current_java, attempt_dir)
         paired = _evaluate_pairings(test_cases, cobol_execs, j_comp.success, j_comp.stderr, j_execs)
         passed = sum(1 for r in paired if r.matched)
         total = len(paired)
@@ -199,6 +260,22 @@ def run_differential_parity(
                 "mismatch_reason": ce.mismatch_reason if ce else None,
                 "total_failing_cases": total - passed,
             }
+            ce_label = f"counterexample {ce.input_data}" if ce else "mismatch"
+            _emit({
+                "type": "stage",
+                "step": 4,
+                "status": "active",
+                "message": f"Repair attempt {repairs_used}/{max_repairs}: fixing {'javac error' if not j_comp.success else ce_label}...",
+            })
+            _emit({
+                "type": "repair_started",
+                "attempt": repairs_used,
+                "max_repairs": max_repairs,
+                "counterexample_input": ce.input_data if ce else None,
+                "cobol_output": ce.cobol_output if ce else "",
+                "java_output_before": ce.java_output if ce else "",
+                "compile_error_before": "" if j_comp.success else j_comp.stderr[:300],
+            })
 
             try:
                 repair_resp, repair_metrics = llm_client.repair_java(
@@ -228,17 +305,27 @@ def run_differential_parity(
                         metrics=exc.metrics,
                     )
                 )
+                _emit({
+                    "type": "repair_done",
+                    "attempt": repairs_used,
+                    "status": "API_ERROR",
+                    "passed": passed,
+                    "total": total,
+                    "root_cause": f"Repair API call failed: {exc}",
+                })
                 break
 
             current_java = candidate_java
+            updated_trace = build_rule_line_map(current_java, rule_ledger)
+            _emit({
+                "type": "java_code",
+                "attempt": repairs_used,
+                "java_code": current_java,
+                "traceability_matrix": [m.model_dump() for m in updated_trace],
+                "root_cause": root_cause,
+            })
             next_dir = tmp_path / f"java_attempt_{repairs_used}"
-            j_comp, j_execs, coverage = run_java_suite(
-                current_java,
-                inputs,
-                work_dir=next_dir,
-                collect_coverage=True,
-                settings=cfg,
-            )
+            j_comp, j_execs, coverage = _run_java_streaming(repairs_used, current_java, next_dir)
             paired = _evaluate_pairings(test_cases, cobol_execs, j_comp.success, j_comp.stderr, j_execs)
             passed = sum(1 for r in paired if r.matched)
 
@@ -247,6 +334,15 @@ def run_differential_parity(
                 if (j_comp.success and passed == total)
                 else ("COMPILE_FAILED" if not j_comp.success else "PARTIAL_PROGRESS")
             )
+            _emit({
+                "type": "repair_done",
+                "attempt": repairs_used,
+                "status": attempt_status,
+                "passed": passed,
+                "total": total,
+                "compiled_after": j_comp.success,
+                "root_cause": root_cause,
+            })
             repair_history.append(
                 RepairAttempt(
                     attempt_number=repairs_used,

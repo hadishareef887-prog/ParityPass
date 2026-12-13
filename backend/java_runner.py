@@ -7,10 +7,10 @@ import subprocess
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 from backend.config import Settings, get_settings
 from backend.schemas import CoverageReport
@@ -241,6 +241,7 @@ def run_java_suite(
     timeout_s: float = 5.0,
     collect_coverage: bool = True,
     settings: Settings | None = None,
+    on_case_done: Callable[[int, int, int, JavaExecResult], None] | None = None,
 ) -> tuple[JavaCompileResult, list[JavaExecResult], CoverageReport]:
     cfg = settings or get_settings()
     input_list = list(inputs)
@@ -256,8 +257,7 @@ def run_java_suite(
         use_jacoco = collect_coverage and cfg.jacoco_ready
         workers = min(6, max(1, len(input_list)))
 
-        def _run_indexed(idx_and_inp: tuple[int, str]) -> JavaExecResult:
-            idx, inp = idx_and_inp
+        def _run_indexed(idx: int, inp: str) -> JavaExecResult:
             exec_file = (target_dir / f"jacoco_{idx % workers}.exec") if use_jacoco else None
             return run_java_case(
                 comp.class_dir,
@@ -269,10 +269,28 @@ def run_java_suite(
             )
 
         if len(input_list) <= 1:
-            results = [_run_indexed((0, inp)) for inp in input_list]
+            results = []
+            for idx, inp in enumerate(input_list):
+                res = _run_indexed(idx, inp)
+                results.append(res)
+                if on_case_done is not None:
+                    on_case_done(idx + 1, len(input_list), idx, res)
         else:
+            results_opt: list[JavaExecResult | None] = [None] * len(input_list)
+            completed = 0
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                results = list(pool.map(_run_indexed, enumerate(input_list)))
+                future_map = {
+                    pool.submit(_run_indexed, idx, inp): idx
+                    for idx, inp in enumerate(input_list)
+                }
+                for fut in as_completed(future_map):
+                    idx = future_map[fut]
+                    res = fut.result()
+                    results_opt[idx] = res
+                    completed += 1
+                    if on_case_done is not None:
+                        on_case_done(completed, len(input_list), idx, res)
+            results = [r for r in results_opt if r is not None]
 
         coverage = CoverageReport(coverage_method="unavailable")
         if collect_coverage:

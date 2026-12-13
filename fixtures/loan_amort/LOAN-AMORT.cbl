@@ -1,0 +1,456 @@
+>>SOURCE FORMAT IS FREE
+*> =====================================================================
+*> ParityPass Synthetic Fixture: LOAN-AMORT.cbl
+*> Purpose : Commercial Loan Amortization, Risk Pricing, Escrow &
+*>           Prepayment Penalty Calculator (MIT License, Team Nexus)
+*> Contract: STDIN  "PRINCIPAL|RATE|TERM_MO|SCORE|TAX_YR|PREPAY_MO|TIER"
+*>           STDOUT "OK|PI_MO|ESCROW_MO|TOTAL_MO|PENALTY|YR1_INT|TAGS"
+*>           or     "ERR|INVALID_INPUT" with return-code 1
+*> Note    : Contrasts explicit ROUNDED vs truncated COBOL intermediate
+*>           division and packed-decimal compounding across up to 480 mo.
+*> =====================================================================
+IDENTIFICATION DIVISION.
+PROGRAM-ID. LOAN-AMORT.
+
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-INPUT-BUFFER.
+   05 WS-INPUT-LINE        PIC X(256) VALUE SPACES.
+   05 WS-PIPE-COUNT        PIC 9(4)   VALUE 0.
+   05 WS-F1-PRIN-STR       PIC X(40)  VALUE SPACES.
+   05 WS-F2-RATE-STR       PIC X(40)  VALUE SPACES.
+   05 WS-F3-TERM-STR       PIC X(40)  VALUE SPACES.
+   05 WS-F4-SCORE-STR      PIC X(40)  VALUE SPACES.
+   05 WS-F5-TAX-STR        PIC X(40)  VALUE SPACES.
+   05 WS-F6-PREPAY-STR     PIC X(40)  VALUE SPACES.
+   05 WS-F7-TIER-STR       PIC X(40)  VALUE SPACES.
+
+01 WS-TRIMMED-FIELDS.
+   05 WS-T1-PRIN           PIC X(40)  VALUE SPACES.
+   05 WS-T2-RATE           PIC X(40)  VALUE SPACES.
+   05 WS-T3-TERM           PIC X(40)  VALUE SPACES.
+   05 WS-T4-SCORE          PIC X(40)  VALUE SPACES.
+   05 WS-T5-TAX            PIC X(40)  VALUE SPACES.
+   05 WS-T6-PREPAY         PIC X(40)  VALUE SPACES.
+   05 WS-T7-TIER           PIC X(40)  VALUE SPACES.
+
+01 WS-RAW-NUMS.
+   05 WS-PRIN-RAW          PIC S9(9)V9(4) VALUE 0.
+   05 WS-RATE-RAW          PIC S9(5)V9(4) VALUE 0.
+   05 WS-TERM-RAW          PIC S9(6)V9(4) VALUE 0.
+   05 WS-SCORE-RAW         PIC S9(6)V9(4) VALUE 0.
+   05 WS-TAX-RAW           PIC S9(9)V9(4) VALUE 0.
+   05 WS-PREPAY-RAW        PIC S9(6)V9(4) VALUE 0.
+
+01 WS-VALIDATED-INPUTS.
+   05 WS-PRIN              PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-BASE-RATE         PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-TERM              PIC S9(4)      COMP-3 VALUE 0.
+   05 WS-SCORE             PIC S9(4)      COMP-3 VALUE 0.
+   05 WS-TAX-YR            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-PREPAY-MO         PIC S9(4)      COMP-3 VALUE 0.
+   05 WS-TIER              PIC X(1)       VALUE SPACE.
+
+01 WS-RATE-WORK.
+   05 WS-EFF-ANNUAL-RATE   PIC S9(3)V99   COMP-3 VALUE 0.
+   05 WS-MONTHLY-RATE      PIC S9(2)V9(8) COMP-3 VALUE 0.
+   05 WS-ONE-PLUS-R        PIC S9(3)V9(8) COMP-3 VALUE 0.
+   05 WS-COMPOUND-POW      PIC S9(11)V9(8) COMP-3 VALUE 1.
+   05 WS-NUMERATOR         PIC S9(15)V9(8) COMP-3 VALUE 0.
+   05 WS-DENOMINATOR       PIC S9(11)V9(8) COMP-3 VALUE 0.
+   05 WS-LOOP-IDX          PIC S9(4)      COMP-3 VALUE 0.
+
+01 WS-PAYMENT-WORK.
+   05 WS-PI-MO             PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-TAX-MO            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-PMI-MO            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-ESCROW-MO         PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-TOTAL-MO          PIC S9(8)V99   COMP-3 VALUE 0.
+
+01 WS-SCHEDULE-WORK.
+   05 WS-BAL               PIC S9(9)V99   COMP-3 VALUE 0.
+   05 WS-MO-INT            PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-MO-PRIN           PIC S9(7)V99   COMP-3 VALUE 0.
+   05 WS-YR1-INT           PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-PREPAY-BAL        PIC S9(9)V99   COMP-3 VALUE 0.
+   05 WS-SIM-LIMIT         PIC S9(4)      COMP-3 VALUE 0.
+   05 WS-SIM-MO            PIC S9(4)      COMP-3 VALUE 0.
+
+01 WS-PENALTY-WORK.
+   05 WS-PEN-RATE          PIC S9(1)V9(4) COMP-3 VALUE 0.
+   05 WS-PENALTY           PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-PEN-CAP           PIC S9(8)V99   COMP-3 VALUE 0.
+   05 WS-WAIVED-FLAG       PIC X(1)       VALUE "N".
+
+01 WS-AUDIT-OUTPUT.
+   05 WS-PI-DISP           PIC Z(7)9.99.
+   05 WS-ESCROW-DISP       PIC Z(7)9.99.
+   05 WS-TOTAL-DISP        PIC Z(8)9.99.
+   05 WS-PEN-DISP          PIC Z(8)9.99.
+   05 WS-YR1-DISP          PIC Z(8)9.99.
+   05 WS-RULE-TAG          PIC X(64)      VALUE SPACES.
+   05 WS-TAG-LEN           PIC 9(4)       VALUE 0.
+
+PROCEDURE DIVISION.
+0000-MAIN-CONTROL.
+    PERFORM 1000-PARSE-INPUT
+    PERFORM 1100-VALIDATE-RANGES
+    PERFORM 2000-CREDIT-RISK-ADJUST
+    PERFORM 2100-TIER-RATE-MODIFIER
+    PERFORM 3000-AMORTIZATION-FACTOR
+    PERFORM 3100-MONTHLY-PI-PAYMENT
+    PERFORM 4000-ESCROW-AND-PMI
+    PERFORM 5000-FIRST-YEAR-AND-PAYOFF-BAL
+    PERFORM 6000-PREPAYMENT-PENALTY
+    PERFORM 7000-CAP-AND-TOTALS
+    PERFORM 8000-EMIT-OUTPUT
+    MOVE 0 TO RETURN-CODE
+    STOP RUN.
+
+*> =====================================================================
+*> R-01: Parse 7 pipe-delimited fields & validate numeric types/bounds
+*> =====================================================================
+1000-PARSE-INPUT.
+    ACCEPT WS-INPUT-LINE FROM SYSIN
+    INSPECT WS-INPUT-LINE TALLYING WS-PIPE-COUNT FOR ALL "|"
+    IF WS-PIPE-COUNT NOT = 6
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    UNSTRING WS-INPUT-LINE DELIMITED BY "|"
+        INTO WS-F1-PRIN-STR
+             WS-F2-RATE-STR
+             WS-F3-TERM-STR
+             WS-F4-SCORE-STR
+             WS-F5-TAX-STR
+             WS-F6-PREPAY-STR
+             WS-F7-TIER-STR
+    END-UNSTRING
+
+    MOVE FUNCTION TRIM(WS-F1-PRIN-STR)   TO WS-T1-PRIN
+    MOVE FUNCTION TRIM(WS-F2-RATE-STR)   TO WS-T2-RATE
+    MOVE FUNCTION TRIM(WS-F3-TERM-STR)   TO WS-T3-TERM
+    MOVE FUNCTION TRIM(WS-F4-SCORE-STR)  TO WS-T4-SCORE
+    MOVE FUNCTION TRIM(WS-F5-TAX-STR)    TO WS-T5-TAX
+    MOVE FUNCTION TRIM(WS-F6-PREPAY-STR) TO WS-T6-PREPAY
+    MOVE FUNCTION TRIM(WS-F7-TIER-STR)   TO WS-T7-TIER
+
+    IF WS-T1-PRIN = SPACES OR WS-T2-RATE = SPACES
+        OR WS-T3-TERM = SPACES OR WS-T4-SCORE = SPACES
+        OR WS-T5-TAX = SPACES OR WS-T6-PREPAY = SPACES
+        OR WS-T7-TIER = SPACES
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF FUNCTION TEST-NUMVAL(WS-T1-PRIN) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T2-RATE) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T3-TERM) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T4-SCORE) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T5-TAX) NOT = 0
+        OR FUNCTION TEST-NUMVAL(WS-T6-PREPAY) NOT = 0
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF FUNCTION LENGTH(FUNCTION TRIM(WS-F7-TIER-STR)) NOT = 1
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-PRIN-RAW   = FUNCTION NUMVAL(WS-T1-PRIN)
+    COMPUTE WS-RATE-RAW   = FUNCTION NUMVAL(WS-T2-RATE)
+    COMPUTE WS-TERM-RAW   = FUNCTION NUMVAL(WS-T3-TERM)
+    COMPUTE WS-SCORE-RAW  = FUNCTION NUMVAL(WS-T4-SCORE)
+    COMPUTE WS-TAX-RAW    = FUNCTION NUMVAL(WS-T5-TAX)
+    COMPUTE WS-PREPAY-RAW = FUNCTION NUMVAL(WS-T6-PREPAY)
+    MOVE WS-T7-TIER(1:1) TO WS-TIER.
+
+1100-VALIDATE-RANGES.
+    IF WS-PRIN-RAW < 1000.00 OR WS-PRIN-RAW > 9999999.99
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-RATE-RAW < 0.50 OR WS-RATE-RAW > 35.00
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-TERM-RAW < 6 OR WS-TERM-RAW > 480
+        OR WS-TERM-RAW NOT = FUNCTION INTEGER(WS-TERM-RAW)
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-SCORE-RAW < 300 OR WS-SCORE-RAW > 850
+        OR WS-SCORE-RAW NOT = FUNCTION INTEGER(WS-SCORE-RAW)
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-TAX-RAW < 0 OR WS-TAX-RAW > 250000.00
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-PREPAY-RAW < 0
+        OR WS-PREPAY-RAW NOT = FUNCTION INTEGER(WS-PREPAY-RAW)
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    IF WS-TIER NOT = "A" AND WS-TIER NOT = "B" AND WS-TIER NOT = "C"
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-PRIN ROUNDED = WS-PRIN-RAW
+    IF WS-PRIN NOT = WS-PRIN-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-BASE-RATE ROUNDED = WS-RATE-RAW
+    IF WS-BASE-RATE NOT = WS-RATE-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-TAX-YR ROUNDED = WS-TAX-RAW
+    IF WS-TAX-YR NOT = WS-TAX-RAW
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    COMPUTE WS-TERM = WS-TERM-RAW
+    COMPUTE WS-SCORE = WS-SCORE-RAW
+    COMPUTE WS-PREPAY-MO = WS-PREPAY-RAW
+
+    IF WS-PREPAY-MO > WS-TERM
+        PERFORM 9000-FAIL-INVALID
+    END-IF
+
+    MOVE WS-BASE-RATE TO WS-EFF-ANNUAL-RATE
+    MOVE SPACES TO WS-RULE-TAG.
+
+*> =====================================================================
+*> R-02: Credit-Score Risk Spread Adjustment
+*> =====================================================================
+2000-CREDIT-RISK-ADJUST.
+    EVALUATE TRUE
+        WHEN WS-SCORE < 580
+            ADD 2.25 TO WS-EFF-ANNUAL-RATE
+            MOVE "R02S" TO WS-RULE-TAG
+        WHEN WS-SCORE >= 580 AND WS-SCORE <= 659
+            ADD 1.15 TO WS-EFF-ANNUAL-RATE
+            MOVE "R02M" TO WS-RULE-TAG
+        WHEN WS-SCORE >= 660 AND WS-SCORE <= 739
+            ADD 0.35 TO WS-EFF-ANNUAL-RATE
+            MOVE "R02N" TO WS-RULE-TAG
+        WHEN OTHER
+            SUBTRACT 0.25 FROM WS-EFF-ANNUAL-RATE
+            MOVE "R02P" TO WS-RULE-TAG
+    END-EVALUATE
+
+    IF WS-EFF-ANNUAL-RATE < 0.50
+        MOVE 0.50 TO WS-EFF-ANNUAL-RATE
+    END-IF.
+
+*> =====================================================================
+*> R-03: Commercial Relationship Tier Rate Modifier & Rate Floor
+*> =====================================================================
+2100-TIER-RATE-MODIFIER.
+    EVALUATE WS-TIER
+        WHEN "A"
+            SUBTRACT 0.40 FROM WS-EFF-ANNUAL-RATE
+            PERFORM 8100-APPEND-TAG-R03A
+        WHEN "B"
+            CONTINUE
+        WHEN "C"
+            ADD 0.75 TO WS-EFF-ANNUAL-RATE
+            PERFORM 8110-APPEND-TAG-R03C
+    END-EVALUATE
+
+    IF WS-EFF-ANNUAL-RATE < 0.50
+        MOVE 0.50 TO WS-EFF-ANNUAL-RATE
+    END-IF
+    IF WS-EFF-ANNUAL-RATE > 45.00
+        MOVE 45.00 TO WS-EFF-ANNUAL-RATE
+    END-IF.
+
+*> =====================================================================
+*> R-04: Fixed-Point Monthly Compounding Factor (8-decimal truncation)
+*> Notice: NO ROUNDED on WS-MONTHLY-RATE or loop compounding steps.
+*> =====================================================================
+3000-AMORTIZATION-FACTOR.
+    COMPUTE WS-MONTHLY-RATE = (WS-EFF-ANNUAL-RATE / 100) / 12
+    COMPUTE WS-ONE-PLUS-R = 1 + WS-MONTHLY-RATE
+    MOVE 1 TO WS-COMPOUND-POW
+
+    PERFORM VARYING WS-LOOP-IDX FROM 1 BY 1 UNTIL WS-LOOP-IDX > WS-TERM
+        COMPUTE WS-COMPOUND-POW = WS-COMPOUND-POW * WS-ONE-PLUS-R
+    END-PERFORM.
+
+*> =====================================================================
+*> R-05: Monthly Principal & Interest (P&I) Payment (ROUNDED to cents)
+*> =====================================================================
+3100-MONTHLY-PI-PAYMENT.
+    COMPUTE WS-NUMERATOR = WS-PRIN * WS-MONTHLY-RATE * WS-COMPOUND-POW
+    COMPUTE WS-DENOMINATOR = WS-COMPOUND-POW - 1
+
+    IF WS-DENOMINATOR <= 0
+        COMPUTE WS-PI-MO ROUNDED = WS-PRIN / WS-TERM
+    ELSE
+        COMPUTE WS-PI-MO ROUNDED = WS-NUMERATOR / WS-DENOMINATOR
+    END-IF
+
+    IF WS-PI-MO < 0.01
+        MOVE 0.01 TO WS-PI-MO
+    END-IF.
+
+*> =====================================================================
+*> R-06: Escrow Tax (truncated / no ROUNDED) & High-Risk PMI Surcharge
+*> =====================================================================
+4000-ESCROW-AND-PMI.
+    MOVE 0 TO WS-TAX-MO
+    MOVE 0 TO WS-PMI-MO
+
+    IF WS-TAX-YR > 0
+        *> Intentional COBOL truncation without ROUNDED
+        COMPUTE WS-TAX-MO = WS-TAX-YR / 12
+    END-IF
+
+    IF WS-SCORE < 680 AND WS-PRIN > 250000.00
+        COMPUTE WS-PMI-MO ROUNDED = (WS-PRIN * 0.0065) / 12
+        PERFORM 8120-APPEND-TAG-R06
+    END-IF
+
+    COMPUTE WS-ESCROW-MO = WS-TAX-MO + WS-PMI-MO.
+
+*> =====================================================================
+*> R-07: Month-by-Month Schedule Simulation (Year 1 Int & Payoff Bal)
+*> =====================================================================
+5000-FIRST-YEAR-AND-PAYOFF-BAL.
+    MOVE WS-PRIN TO WS-BAL
+    MOVE 0 TO WS-YR1-INT
+    MOVE WS-PRIN TO WS-PREPAY-BAL
+
+    MOVE 12 TO WS-SIM-LIMIT
+    IF WS-PREPAY-MO > WS-SIM-LIMIT
+        MOVE WS-PREPAY-MO TO WS-SIM-LIMIT
+    END-IF
+    IF WS-SIM-LIMIT > WS-TERM
+        MOVE WS-TERM TO WS-SIM-LIMIT
+    END-IF
+
+    PERFORM 5100-STEP-ONE-MONTH
+        VARYING WS-SIM-MO FROM 1 BY 1
+        UNTIL WS-SIM-MO > WS-SIM-LIMIT OR WS-BAL <= 0.
+
+5100-STEP-ONE-MONTH.
+    COMPUTE WS-MO-INT ROUNDED = WS-BAL * WS-MONTHLY-RATE
+    COMPUTE WS-MO-PRIN = WS-PI-MO - WS-MO-INT
+
+    IF WS-MO-PRIN > WS-BAL
+        MOVE WS-BAL TO WS-MO-PRIN
+    END-IF
+    IF WS-MO-PRIN < 0
+        MOVE 0 TO WS-MO-PRIN
+    END-IF
+
+    SUBTRACT WS-MO-PRIN FROM WS-BAL
+
+    IF WS-SIM-MO <= 12
+        ADD WS-MO-INT TO WS-YR1-INT
+    END-IF
+
+    IF WS-PREPAY-MO > 0 AND WS-SIM-MO = WS-PREPAY-MO
+        MOVE WS-BAL TO WS-PREPAY-BAL
+    END-IF.
+
+*> =====================================================================
+*> R-08: Step-Down Early Prepayment Penalty & Tier A Loyalty Waiver
+*> =====================================================================
+6000-PREPAYMENT-PENALTY.
+    MOVE 0 TO WS-PEN-RATE
+    MOVE 0 TO WS-PENALTY
+    MOVE "N" TO WS-WAIVED-FLAG
+
+    IF WS-PREPAY-MO > 0
+        EVALUATE TRUE
+            WHEN WS-PREPAY-MO <= 12
+                MOVE 0.0300 TO WS-PEN-RATE
+            WHEN WS-PREPAY-MO <= 24
+                MOVE 0.0200 TO WS-PEN-RATE
+            WHEN WS-PREPAY-MO <= 36
+                MOVE 0.0100 TO WS-PEN-RATE
+            WHEN OTHER
+                MOVE 0 TO WS-PEN-RATE
+        END-EVALUATE
+
+        IF WS-TIER = "A" AND WS-PREPAY-MO > 24
+            MOVE 0 TO WS-PEN-RATE
+            MOVE "Y" TO WS-WAIVED-FLAG
+            PERFORM 8130-APPEND-TAG-R08W
+        ELSE
+            IF WS-PEN-RATE > 0
+                COMPUTE WS-PENALTY ROUNDED = WS-PREPAY-BAL * WS-PEN-RATE
+                PERFORM 8140-APPEND-TAG-R08P
+            END-IF
+        END-IF
+    END-IF.
+
+*> =====================================================================
+*> R-09: Prepayment Penalty 5% Principal Cap & Total Monthly Outflow
+*> =====================================================================
+7000-CAP-AND-TOTALS.
+    IF WS-PENALTY > 0
+        COMPUTE WS-PEN-CAP ROUNDED = WS-PRIN * 0.0500
+        IF WS-PENALTY > WS-PEN-CAP
+            MOVE WS-PEN-CAP TO WS-PENALTY
+            PERFORM 8150-APPEND-TAG-R09C
+        END-IF
+    END-IF
+
+    COMPUTE WS-TOTAL-MO = WS-PI-MO + WS-ESCROW-MO.
+
+*> =====================================================================
+*> R-10: Canonical Output Format & Tag Stitching
+*> =====================================================================
+8000-EMIT-OUTPUT.
+    MOVE WS-PI-MO     TO WS-PI-DISP
+    MOVE WS-ESCROW-MO TO WS-ESCROW-DISP
+    MOVE WS-TOTAL-MO  TO WS-TOTAL-DISP
+    MOVE WS-PENALTY   TO WS-PEN-DISP
+    MOVE WS-YR1-INT   TO WS-YR1-DISP
+
+    DISPLAY "OK|"
+        FUNCTION TRIM(WS-PI-DISP) "|"
+        FUNCTION TRIM(WS-ESCROW-DISP) "|"
+        FUNCTION TRIM(WS-TOTAL-DISP) "|"
+        FUNCTION TRIM(WS-PEN-DISP) "|"
+        FUNCTION TRIM(WS-YR1-DISP) "|"
+        FUNCTION TRIM(WS-RULE-TAG).
+
+8100-APPEND-TAG-R03A.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R03A"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8110-APPEND-TAG-R03C.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R03C"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8120-APPEND-TAG-R06.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R06"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8130-APPEND-TAG-R08W.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R08W"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8140-APPEND-TAG-R08P.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R08P"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+8150-APPEND-TAG-R09C.
+    STRING FUNCTION TRIM(WS-RULE-TAG) "+R09C"
+        DELIMITED BY SIZE INTO WS-RULE-TAG
+    END-STRING.
+
+9000-FAIL-INVALID.
+    DISPLAY "ERR|INVALID_INPUT"
+    MOVE 1 TO RETURN-CODE
+    STOP RUN.

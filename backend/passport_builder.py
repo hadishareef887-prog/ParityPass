@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import difflib
 import json
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Callable
 
-from backend.cobol_runner import run_cobol_suite
+from backend.cobol_runner import compile_cobol, run_cobol_suite
 from backend.config import Settings, get_settings
 from backend.gemini_client import (
     GeminiAPIError,
@@ -164,14 +166,34 @@ def list_passports(passports_dir: Path) -> list[BehaviorPassport]:
 
 def _load_fixture_inputs(module_name: str, settings: Settings) -> tuple[list[str], list[str]]:
     name_upper = module_name.upper()
-    if "INV" in name_upper:
-        base_f = settings.fixtures_dir / "inv_fee" / "inputs_baseline.json"
-        inv_f = settings.fixtures_dir / "inv_fee" / "inputs_invalid.json"
-    elif "TIER" in name_upper:
-        base_f = settings.fixtures_dir / "tier_disc" / "inputs_baseline.json"
-        inv_f = settings.fixtures_dir / "tier_disc" / "inputs_invalid.json"
-    else:
+    folder_map = {
+        "INV-FEE": "inv_fee",
+        "INV": "inv_fee",
+        "TIER-DISC": "tier_disc",
+        "TIER": "tier_disc",
+        "LOAN-AMORT": "loan_amort",
+        "LOAN": "loan_amort",
+        "PAYROLL-CALC": "payroll_calc",
+        "PAYROLL": "payroll_calc",
+    }
+    sub = folder_map.get(name_upper)
+    if not sub:
+        for key, folder in folder_map.items():
+            if key in name_upper:
+                sub = folder
+                break
+    if not sub and settings.fixtures_dir.exists():
+        for cbl in settings.fixtures_dir.rglob("*.cbl"):
+            if cbl.stem.upper() == name_upper:
+                sub_dir = cbl.parent
+                base_f = sub_dir / "inputs_baseline.json"
+                inv_f = sub_dir / "inputs_invalid.json"
+                baseline = json.loads(base_f.read_text(encoding="utf-8")) if base_f.exists() else []
+                invalid = json.loads(inv_f.read_text(encoding="utf-8")) if inv_f.exists() else []
+                return baseline, invalid
         return [], []
+    base_f = settings.fixtures_dir / sub / "inputs_baseline.json"
+    inv_f = settings.fixtures_dir / sub / "inputs_invalid.json"
     baseline = json.loads(base_f.read_text(encoding="utf-8")) if base_f.exists() else []
     invalid = json.loads(inv_f.read_text(encoding="utf-8")) if inv_f.exists() else []
     return baseline, invalid
@@ -187,33 +209,141 @@ def run_full_pipeline(
     invalid_inputs: list[str] | None = None,
     settings: Settings | None = None,
     persist: bool = True,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> BehaviorPassport:
     cfg = settings or get_settings()
     llm_client = MockGeminiClient(inject_initial_bug=True) if mock_llm else GeminiClient(settings=cfg)
     execution_mode = "mock_offline_ci" if mock_llm else "live_gemini"
     numbered_cobol = number_cobol_lines(cobol_source)
 
+    def _emit(ev: dict[str, Any]) -> None:
+        if on_event is not None:
+            on_event(ev)
+
     fix_base, fix_inv = _load_fixture_inputs(module_name, cfg)
     eff_baseline = baseline_inputs if baseline_inputs is not None else fix_base
     eff_invalid = invalid_inputs if invalid_inputs is not None else fix_inv
+    static_unsupported = scan_unsupported_constructs(cobol_source)
+
+    # Stage 0: Compile COBOL first so oracle readiness & syntax errors surface immediately
+    _emit({
+        "type": "stage",
+        "step": 0,
+        "status": "active",
+        "message": f"Compiling {module_name} ({len(cobol_source.splitlines())} lines) with GnuCOBOL...",
+    })
+    with tempfile.TemporaryDirectory(prefix="paritypass_cobol_pre_") as pre_tmp:
+        cobol_pre = compile_cobol(cobol_source, Path(pre_tmp), program_name=module_name, settings=cfg)
+    if not cobol_pre.success:
+        _emit({
+            "type": "stage",
+            "step": 0,
+            "status": "error",
+            "message": f"GnuCOBOL compilation failed: {cobol_pre.stderr[:220]}",
+        })
+        err_ledger = RuleLedger(
+            program_name=module_name,
+            summary="COBOL oracle failed to compile before translation.",
+            io_contract="",
+            unsupported_constructs=static_unsupported,
+        )
+        outcome = ParityEngineOutcome(
+            cobol_compiled=False,
+            cobol_compile_error=cobol_pre.stderr or "COBOL compilation failed",
+            initial_java_code="",
+            final_java_code="",
+            final_compiled=False,
+            final_compile_error="",
+            results=[],
+            passed_count=0,
+            total_count=0,
+            coverage=CoverageReport(coverage_method="unavailable"),
+            repairs_applied=0,
+            status="COBOL_COMPILE_FAILED",
+            error_detail=cobol_pre.stderr,
+        )
+        passport = build_behavior_passport(
+            module_name=module_name,
+            cobol_source=cobol_source,
+            ledger=err_ledger,
+            outcome=outcome,
+            gemini_calls=[],
+            execution_mode=execution_mode,
+            active_model=cfg.gemini_model or "",
+        )
+        if persist:
+            save_passport(passport, cfg.passports_dir)
+        _emit({"type": "complete", "passport": passport.model_dump()})
+        return passport
+
+    _emit({
+        "type": "stage",
+        "step": 0,
+        "status": "done",
+        "message": f"Compiled {module_name}.cbl via GnuCOBOL in {cobol_pre.compile_ms}ms.",
+    })
 
     gemini_calls: list[GeminiCallMetrics] = []
+    failed_stage = 1
     try:
         active_model = llm_client.discover_active_model()
+        _emit({
+            "type": "stage",
+            "step": 1,
+            "status": "active",
+            "message": f"Extracting plain-English Rule Ledger via {active_model}...",
+        })
         ledger, m1 = llm_client.extract_rule_ledger(numbered_cobol, program_name=module_name)
+        active_model = m1.model or active_model
         gemini_calls.append(m1)
+        _emit({
+            "type": "rule_ledger",
+            "active_model": active_model,
+            "rule_ledger": ledger.model_dump(),
+            "latency_ms": m1.latency_ms,
+            "tokens": m1.total_tokens,
+        })
+        _emit({
+            "type": "stage",
+            "step": 1,
+            "status": "done",
+            "message": f"Extracted {len(ledger.rules)} rules via {active_model} ({m1.latency_ms:.0f}ms, {m1.total_tokens} tokens).",
+        })
+
+        failed_stage = 2
+        _emit({
+            "type": "stage",
+            "step": 2,
+            "status": "active",
+            "message": f"Translating {module_name} to Java 21 BigDecimal via {active_model}...",
+        })
         translation, m2 = llm_client.translate_to_java(numbered_cobol, ledger, ledger.io_contract)
+        active_model = m2.model or active_model
         gemini_calls.append(m2)
+        _emit({
+            "type": "java_code",
+            "attempt": 0,
+            "java_code": translation.java_code,
+            "traceability_matrix": [m.model_dump() for m in translation.rule_line_map],
+            "latency_ms": m2.latency_ms,
+            "tokens": m2.total_tokens,
+        })
+        _emit({
+            "type": "stage",
+            "step": 2,
+            "status": "done",
+            "message": f"Generated initial ParityTarget.java ({len(translation.java_code.splitlines())} lines, {m2.latency_ms:.0f}ms).",
+        })
     except GeminiAPIError as exc:
         gemini_calls.append(exc.metrics)
         empty_ledger = RuleLedger(
             program_name=module_name,
-            summary="Rule extraction failed due to Gemini API error.",
+            summary="Rule extraction or translation failed due to Gemini API error.",
             io_contract="",
-            unsupported_constructs=scan_unsupported_constructs(cobol_source),
+            unsupported_constructs=static_unsupported,
         )
         outcome = ParityEngineOutcome(
-            cobol_compiled=False,
+            cobol_compiled=True,
             cobol_compile_error="",
             initial_java_code="",
             final_java_code="",
@@ -234,10 +364,12 @@ def run_full_pipeline(
             outcome=outcome,
             gemini_calls=gemini_calls,
             execution_mode=execution_mode,
-            active_model=cfg.gemini_model or "",
+            active_model=exc.metrics.model or cfg.gemini_model or "",
         )
         if persist:
             save_passport(passport, cfg.passports_dir)
+        _emit({"type": "stage", "step": failed_stage, "status": "error", "message": str(exc)})
+        _emit({"type": "complete", "passport": passport.model_dump()})
         return passport
 
     suite = generate_test_suite(
@@ -247,6 +379,12 @@ def run_full_pipeline(
         custom_inputs=custom_inputs or [],
         run_fuzz=run_fuzz,
     )
+    _emit({
+        "type": "stage",
+        "step": 3,
+        "status": "active",
+        "message": f"Running {len(suite)} differential inputs against GnuCOBOL vs Java 21...",
+    })
 
     outcome = run_differential_parity(
         cobol_source=cobol_source,
@@ -256,8 +394,31 @@ def run_full_pipeline(
         llm_client=llm_client,
         program_name=module_name,
         settings=cfg,
+        on_event=on_event,
     )
+    _emit({
+        "type": "stage",
+        "step": 3,
+        "status": "done",
+        "message": f"Dual parity finished: {outcome.passed_count}/{outcome.total_count} passed.",
+    })
+    _emit({
+        "type": "stage",
+        "step": 4,
+        "status": "done",
+        "message": (
+            f"Completed {outcome.repairs_applied} bounded repair attempt(s)."
+            if outcome.repairs_applied > 0
+            else "Zero mismatches detected — repair loop skipped."
+        ),
+    })
 
+    _emit({
+        "type": "stage",
+        "step": 5,
+        "status": "active",
+        "message": "Packaging JaCoCo coverage, residual risks & Behavior Passport...",
+    })
     passport = build_behavior_passport(
         module_name=module_name,
         cobol_source=cobol_source,
@@ -269,6 +430,13 @@ def run_full_pipeline(
     )
     if persist:
         save_passport(passport, cfg.passports_dir)
+    _emit({
+        "type": "stage",
+        "step": 5,
+        "status": "done",
+        "message": f"Issued Behavior Passport {passport.passport_id} ({passport.parity_rate_pct}%).",
+    })
+    _emit({"type": "complete", "passport": passport.model_dump()})
     return passport
 
 
